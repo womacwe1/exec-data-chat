@@ -3,7 +3,7 @@ import time
 import streamlit as st
 import duckdb
 import pandas as pd
-from agent import run_agent, make_client
+from agent import run_agent, make_client, refusal_summary, MAX_ROWS, QUERY_TIMEOUT_S
 
 st.set_page_config(page_title="Executive Data Assistant", layout="centered")
 st.title("📊 Executive Data Assistant")
@@ -40,13 +40,18 @@ else:
 st.sidebar.caption("Exact-match query caching enabled (`TTL = 1 hr`).")
 st.sidebar.divider()
 st.sidebar.markdown("**Governance Layer**")
+mask_names = st.sidebar.checkbox("Mask customer names", value=False, help="Replaces company_name with a pseudonym before anyone, including the model, sees it.")
+st.sidebar.caption(f"Guardrails: one table (`mart_customer_health`), SELECT only, max {MAX_ROWS} rows, {QUERY_TIMEOUT_S}s query limit.")
+_refusals = refusal_summary()
+if _refusals:
+    st.sidebar.caption("Refused or blocked so far: " + ", ".join(f"{code} {n}" for code, n in sorted(_refusals.items())))
 st.sidebar.info("Agent with 3 tools (query_mart, lookup_metric, escalate) on `mart_customer_health`: SQL validated, run on a read-only DuckDB lock, checked against `metrics.yml`.")
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def run_governed_query(user_question: str, selected_backend: str, key: str):
+def run_governed_query(user_question: str, selected_backend: str, key: str, mask: bool = False):
     backend_name = "ollama" if selected_backend == "Local Ollama (llama3.2)" else "openai"
     client, model_name = make_client(backend_name, key)
-    return run_agent(user_question, client, model_name)
+    return run_agent(user_question, client, model_name, masked_columns=["company_name"] if mask else None)
 
 question = st.text_input("What would you like to know?", placeholder="e.g., Compare total ARR and critical tickets by account status")
 
@@ -57,7 +62,7 @@ if st.button("Run Analysis") and question:
         start_time = time.time()
         try:
             with st.spinner("Running governed agent..."):
-                result = run_governed_query(question.strip(), backend, api_key)
+                result = run_governed_query(question.strip(), backend, api_key, mask_names)
             elapsed = round(time.time() - start_time, 3)
 
             st.caption(f"Tool used: **{result.tool}** | completed in {elapsed}s (cached questions return in < 0.01s)")
@@ -66,6 +71,10 @@ if st.button("Run Analysis") and question:
                 st.subheader("Results")
                 if result.check_passed is False:
                     st.warning(result.message)
+                if result.truncated:
+                    st.info(f"Showing the first {MAX_ROWS} rows only.")
+                if result.masked:
+                    st.caption("Masked columns: " + ", ".join(result.masked))
                 st.dataframe(result.df, use_container_width=True)
 
                 cat_cols = result.df.select_dtypes(include=["object", "string", "category"]).columns.tolist()

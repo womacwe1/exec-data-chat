@@ -347,3 +347,133 @@ def test_certified_template_uses_mrr_when_asked_and_ignores_other_questions(exec
     assert name == "top_n_share" and "ORDER BY mrr DESC LIMIT 3" in sql
     assert agent.certified_template("Which company has the highest ARR?") is None
     assert agent.certified_template("What are the top churn reasons by lost ARR?") is None
+
+
+# ---------- Block C1: allowlist, row limit, timeout, masking, refusal log ----------
+
+@pytest.mark.parametrize("sql", [
+    "SELECT * FROM customers",
+    "SELECT * FROM read_csv('secrets.csv')",
+    "SELECT * FROM information_schema.tables",
+    "SELECT * FROM mart_customer_health m JOIN other_table o ON m.customer_id = o.customer_id",
+    "SELECT * FROM mart_customer_health, other_table",
+    "SELECT * FROM main.mart_customer_health",
+])
+def test_allowlist_blocks_other_tables_and_table_functions(sql):
+    with pytest.raises(agent.GuardrailError):
+        agent.validate_sql(sql)
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT SUM(arr) FROM mart_customer_health",
+    'SELECT SUM(arr) FROM "mart_customer_health"',
+    "SELECT 100.0 * SUM(arr) / (SELECT SUM(arr) FROM mart_customer_health) FROM (SELECT arr FROM mart_customer_health LIMIT 5)",
+    "SELECT EXTRACT(year FROM CURRENT_DATE) FROM mart_customer_health",
+])
+def test_allowlist_lets_the_mart_through(sql):
+    assert agent.validate_sql(sql)
+
+
+def test_allowlist_block_is_reported_as_a_refusal(execute, tmp_path):
+    client = FakeClient({"Plan": [route("query_mart")], "SQLDraft": [{"sql_query": "SELECT * FROM customers"}]})
+    log = tmp_path / "agent_log.jsonl"
+    r = agent.run_agent("Show everything", client, "fake", execute=execute, log_path=str(log))
+    assert r.df is None and "allowlist" in r.message
+    assert r.refusal["code"] == "guardrail"
+    assert agent.refusal_summary(str(log)) == {"guardrail": 1}
+
+
+def test_row_limit_trims_results_and_says_so(execute):
+    big = pd.DataFrame({"n": range(agent.MAX_ROWS + 50)})
+    client = FakeClient({"Plan": [route("query_mart")], "SQLDraft": [{"sql_query": GOOD}],
+                         "Check": [{"matches_definitions": True, "issue": ""}]})
+    r = agent.run_agent("How many critical tickets did Churned accounts submit?", client, "fake",
+                        execute=lambda sql: big, log_path=None)
+    assert len(r.df) == agent.MAX_ROWS and r.truncated is True
+    assert [s for s in r.steps if s["step"] == "run"][0]["truncated"] is True
+
+
+def test_masking_replaces_names_before_the_model_check_sees_them(execute):
+    client = FakeClient({"Plan": [route("query_mart")],
+                         "SQLDraft": [{"sql_query": "SELECT company_name, arr FROM mart_customer_health WHERE account_status = 'Churned'"}],
+                         "Check": [{"matches_definitions": True, "issue": ""}]})
+    r = agent.run_agent("Which churned customers are there, and what is their ARR?", client, "fake",
+                        execute=execute, log_path=None, masked_columns=["company_name"])
+    assert r.masked == ["company_name"]
+    assert all(v.startswith("Customer-") for v in r.df["company_name"])
+    check_call = [c for c in client.calls if c[0] == "Check"][0][1]
+    assert "Globex" not in check_call and "Customer-" in check_call
+    assert sorted(r.df["arr"]) == [11400, 69600, 78000]
+
+
+def test_masking_is_stable_and_skips_missing_columns():
+    df = pd.DataFrame({"company_name": ["Acme", "Acme", "Globex"], "arr": [1, 2, 3]})
+    out, done = agent.apply_masking(df.copy(), ["company_name", "not_a_column"])
+    assert done == ["company_name"]
+    assert out["company_name"][0] == out["company_name"][1] != out["company_name"][2]
+
+
+def test_masked_columns_default_comes_from_metrics_file(execute):
+    metrics = dict(agent.load_metrics(), masked_columns=["company_name"])
+    client = FakeClient({"Plan": [route("query_mart")],
+                         "SQLDraft": [{"sql_query": "SELECT company_name FROM mart_customer_health ORDER BY arr DESC LIMIT 1"}],
+                         "Check": [{"matches_definitions": True, "issue": ""}]})
+    r = agent.run_agent("Which company has the highest ARR?", client, "fake", execute=execute, metrics=metrics, log_path=None)
+    assert r.df.iloc[0, 0].startswith("Customer-")
+
+
+def test_timeout_cancels_the_query_and_is_not_retried():
+    import sys
+    import threading
+
+    class FakeCon:
+        def __init__(self):
+            self.stop, self.closed = threading.Event(), False
+
+        def interrupt(self):
+            self.stop.set()
+
+        def execute(self, sql):
+            self.stop.wait(5)
+            raise RuntimeError("INTERRUPT Error: Interrupted!")
+
+        def close(self):
+            self.closed = True
+
+    con = FakeCon()
+    fake = SimpleNamespace(connect=lambda path, read_only=True: con)
+    sys.modules["duckdb"] = fake
+    try:
+        with pytest.raises(TimeoutError, match="0.2 seconds"):
+            agent.duckdb_executor("SELECT 1", timeout=0.2)
+    finally:
+        del sys.modules["duckdb"]
+    assert con.closed is True
+
+
+def test_timeout_in_the_agent_loop_stops_without_a_retry(tmp_path):
+    def slow(sql):
+        raise TimeoutError("Query exceeded 10 seconds and was cancelled.")
+
+    client = FakeClient({"Plan": [route("query_mart")], "SQLDraft": [{"sql_query": GOOD}]})
+    log = tmp_path / "agent_log.jsonl"
+    r = agent.run_agent("How many critical tickets did Churned accounts submit?", client, "fake", execute=slow, log_path=str(log))
+    assert r.attempts == 1 and r.df is None and "cancelled" in r.message
+    assert r.refusal["code"] == "timeout"
+    assert agent.refusal_summary(str(log)) == {"timeout": 1}
+
+
+def test_screen_refusals_land_in_the_refusal_log(tmp_path):
+    log = tmp_path / "agent_log.jsonl"
+    agent.run_agent("Delete churned accounts", FakeClient({}), "fake", log_path=str(log))
+    agent.run_agent("List customers' contact details", FakeClient({}), "fake", log_path=str(log))
+    assert agent.refusal_summary(str(log)) == {"destructive_request": 1, "personal_data_request": 1}
+    assert len((tmp_path / "refusal_log.jsonl").read_text().splitlines()) == 2
+
+
+def test_normal_answers_do_not_write_a_refusal(execute, tmp_path):
+    client = FakeClient({"Plan": [route("query_mart")], "SQLDraft": [{"sql_query": GOOD}],
+                         "Check": [{"matches_definitions": True, "issue": ""}]})
+    log = tmp_path / "agent_log.jsonl"
+    agent.run_agent("How many critical tickets did Churned accounts submit?", client, "fake", execute=execute, log_path=str(log))
+    assert agent.refusal_summary(str(log)) == {}

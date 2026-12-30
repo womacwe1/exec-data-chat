@@ -44,6 +44,9 @@ metrics:
     sql: account_status = 'Active' AND critical_tickets >= 1 AND avg_csat_score <= 3
     notes: Use as a WHERE filter. It can legitimately return no rows.
 
+# Columns whose values are replaced with pseudonyms before anyone (or any model) sees them. Example: [company_name]
+masked_columns: []
+
 rules:
   - Return exactly one SELECT statement and nothing else.
   - Columns described as per-customer hold one value per customer. When the question asks for a total, count or average across customers, aggregate with SUM, COUNT or AVG. Do not return a per-customer column unaggregated unless the question asks for a list of customers.
