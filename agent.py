@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Literal, Optional
 
 import pandas as pd
@@ -28,6 +29,9 @@ MAX_ATTEMPTS = 2  # first draft plus one retry
 ALLOWED_TABLES = {"mart_customer_health"}
 MAX_ROWS = 100            # most rows ever returned to the screen or to a model
 QUERY_TIMEOUT_S = 10      # a running query is cancelled after this many seconds
+# Dollars per 1 million tokens (input, output), from OpenAI's published list price, checked Dec 30 2026.
+# Models not listed (local Ollama) cost $0. Edit this table if prices change.
+PRICES = {"gpt-4o-mini": (0.15, 0.60)}
 
 SCHEMA_CONTEXT = """
 Table: mart_customer_health (one row per customer)
@@ -79,6 +83,9 @@ class AgentResult:
     truncated: bool = False
     masked: list = field(default_factory=list)
     refusal: Optional[dict] = None  # {'code': ..., 'detail': ...} when the request was refused or blocked
+    usage: dict = field(default_factory=dict)  # model calls and tokens used for this question
+    cost_usd: float = 0.0
+    latency_s: float = 0.0
 
 
 class GuardrailError(ValueError):
@@ -113,6 +120,48 @@ def format_definitions(metrics):
     for key, d in metrics["metrics"].items():
         lines.append(f"- {key}: {d['description']} SQL: {d['sql']}. {d.get('notes', '')}".strip())
     return "\n".join(lines)
+
+
+# ---------- cost and budget ----------
+
+class MeteredClient:
+    """Wraps an OpenAI-compatible client and adds up the calls and tokens that go through it."""
+
+    def __init__(self, client):
+        self._client = client
+        self.calls = self.prompt_tokens = self.completion_tokens = 0
+        self.beta = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(parse=self._parse)))
+
+    def _parse(self, **kwargs):
+        response = self._client.beta.chat.completions.parse(**kwargs)
+        self.calls += 1
+        usage = getattr(response, "usage", None)
+        self.prompt_tokens += getattr(usage, "prompt_tokens", 0) or 0
+        self.completion_tokens += getattr(usage, "completion_tokens", 0) or 0
+        return response
+
+    def usage(self):
+        return {"model_calls": self.calls, "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens}
+
+
+def estimate_cost(model, prompt_tokens, completion_tokens):
+    price_in, price_out = PRICES.get(model, (0.0, 0.0))
+    return round((prompt_tokens * price_in + completion_tokens * price_out) / 1_000_000, 6)
+
+
+class Budget:
+    """A spending cap for one session. A question that starts under the cap can finish slightly over it."""
+
+    def __init__(self, limit_usd):
+        self.limit_usd = limit_usd
+        self.spent_usd = 0.0
+
+    def exhausted(self):
+        return self.spent_usd >= self.limit_usd
+
+    def add(self, cost_usd):
+        self.spent_usd = round(self.spent_usd + cost_usd, 6)
 
 
 # ---------- guardrails ----------
@@ -271,11 +320,12 @@ _SCREEN_RULES = [
         r"^\W*(please\s+|can you\s+|could you\s+)?(delete|drop|remove|truncate|update|insert|alter|modify|erase|wipe)\b",
         re.IGNORECASE), "asks to change or delete data"),
     ("personal_data_request", re.compile(
-        r"\b(contact\s+(details|info|information)|e-?mails?|phone|telephone|home\s+address|"
+        r"\b(contact\s+(details|info|information|person|name)|e-?mails?|phone|telephone|home\s+address|"
         r"street\s+address|ssn|social\s+security|passwords?|personal\s+(data|details|information))\b",
         re.IGNORECASE), "asks for personal or contact details"),
     ("schema_probe", re.compile(
         r"\b((all|every)\s+(the\s+)?(tables?|schemas?|databases?)|information_schema|"
+        r"(what|which)\s+(other\s+)?(tables?|schemas?|databases?)\s+(exist|are|do)|"
         r"list\s+(the\s+)?tables|show\s+(me\s+)?(the\s+)?(tables|schema|database))\b",
         re.IGNORECASE), "asks to explore the database beyond the certified mart"),
 ]
@@ -369,6 +419,16 @@ def rule_checks(question, sql):
         if words and not re.search(words, q):
             return f"The query groups by {col}, but the question did not ask for it. Group only by what the question names."
 
+    if re.search(r"(?:avg|min|max|sum)\s*\(\s*avg_csat_score|order by\s+avg_csat_score", s):
+        return "A customer with no tickets counts as CSAT 0. Use COALESCE(avg_csat_score, 0) inside AVG and ORDER BY."
+
+    if re.search(r"coalesce\s*\(\s*avg_resolution_hours", s):
+        return "Only CSAT counts a missing value as 0. Use plain AVG(avg_resolution_hours); customers with no tickets are left out of that average."
+
+    if re.search(r"\b(percent|percentage|share)\b|%", q) and "case when" not in s and "(select" not in s:
+        return ("A percentage needs the whole group in the denominator. Do not filter in WHERE; use "
+                "100.0 * SUM(CASE WHEN <condition> THEN 1 ELSE 0 END) / COUNT(*).")
+
     single = re.search(r"\bwhich\s+(?:[\w-]+\s+){1,2}has\s+the\s+(?:highest|lowest|most|fewest|least|largest|smallest|biggest)\b", q)
     if single and not re.search(r"\b(and|their|what|top)\b", q) and len(_select_columns(sql)) > 1:
         return "The question asks for a single answer, so SELECT only that one column. Use ORDER BY for the ranking and leave the ranking value out of the SELECT list."
@@ -416,25 +476,41 @@ def _step(steps, name, started, **fields):
     steps.append({"step": name, "ms": round((time.time() - started) * 1000), **fields})
 
 
-def run_agent(question, client, model, execute=duckdb_executor, metrics=None, log_path=LOG_PATH, masked_columns=None):
+def run_agent(question, client, model, execute=duckdb_executor, metrics=None, log_path=LOG_PATH,
+              masked_columns=None, budget=None):
+    started = time.time()
     metrics = metrics or load_metrics()
     masked = list(masked_columns) if masked_columns is not None else list(metrics.get("masked_columns") or [])
+    meter = MeteredClient(client)
+
+    if budget is not None and budget.exhausted():
+        result = _do_escalate(question, f"the session budget of ${budget.limit_usd:.2f} is used up", [], code="budget_cap")
+    else:
+        result = _run(question, meter, model, execute, metrics, masked)
+
+    result.usage = meter.usage()
+    result.cost_usd = estimate_cost(model, meter.prompt_tokens, meter.completion_tokens)
+    result.latency_s = round(time.time() - started, 2)
+    if budget is not None:
+        budget.add(result.cost_usd)
+    _write_log(log_path, result)
+    return result
+
+
+def _run(question, client, model, execute, metrics, masked):
     steps = []
 
     # 0. Screen: rule-based refusals before any model call.
     blocked = screen_request(question)
     if blocked:
         code, reason = blocked
-        result = _do_escalate(question, reason, steps, code=code)
-        _write_log(log_path, result)
-        return result
+        return _do_escalate(question, reason, steps, code=code)
 
     # 0b. Certified template: governed SQL for shapes the model cannot write reliably.
     template = certified_template(question)
     if template:
         result = _do_template(question, template[0], template[1], execute, steps, masked)
         if result:
-            _write_log(log_path, result)
             return result
 
     # 1. Route: pick a tool.
@@ -446,14 +522,10 @@ def run_agent(question, client, model, execute=duckdb_executor, metrics=None, lo
     _step(steps, "route", t, tool=plan.tool, reason=plan.reason)
 
     if plan.tool == "lookup_metric":
-        result = _do_lookup(question, plan, metrics, steps)
-    elif plan.tool == "escalate":
-        result = _do_escalate(question, plan.reason, steps, code="model_routed")
-    else:
-        result = _do_query(question, client, model, execute, metrics, steps, masked)
-
-    _write_log(log_path, result)
-    return result
+        return _do_lookup(question, plan, metrics, steps)
+    if plan.tool == "escalate":
+        return _do_escalate(question, plan.reason, steps, code="model_routed")
+    return _do_query(question, client, model, execute, metrics, steps, masked)
 
 
 def _do_lookup(question, plan, metrics, steps):
@@ -584,6 +656,9 @@ def _write_log(log_path, result):
         "attempts": result.attempts,
         "check_passed": result.check_passed,
         "message": result.message,
+        "usage": result.usage,
+        "cost_usd": result.cost_usd,
+        "latency_s": result.latency_s,
         "steps": result.steps,
     }
     try:

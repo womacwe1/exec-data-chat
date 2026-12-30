@@ -1,5 +1,7 @@
 # Executive Data Assistant
 
+![tests](https://github.com/womacwe1/exec-data-chat/actions/workflows/tests.yml/badge.svg)
+
 A governed natural-language analytics agent built with Python, DuckDB, Streamlit and an LLM (OpenAI or a local Ollama model). Non-technical leaders ask plain-English business questions and receive audited SQL, a results table and an automatic chart. Every question runs against a certified dbt mart, not raw tables, and every answer shows which tool was used and the steps taken.
 
 All data is synthetic. This is a portfolio demo, not a production system.
@@ -12,7 +14,8 @@ All data is synthetic. This is a portfolio demo, not a production system.
 * **Agent loop:** route, draft SQL, validate, run, then check. The check has two parts: deterministic rules (right unit, company names when the question asks which companies, GROUP BY for comparisons) and a model review against the governed metric definitions. A failed check or SQL error gets one retry with the reviewer's feedback.
 * **Governed metric definitions:** `metrics.yml` holds the definition, SQL pattern and usage notes for each metric, plus worked examples. It is part of the prompt and the source for `lookup_metric`.
 * **Structured outputs:** Pydantic models force the LLM to return a route, a `sql_query` field or a check verdict, which prevents conversational text from breaking execution.
-* **Step log:** every step (route, draft, validate, run, check) is shown in the app and appended to `agent_log.jsonl`.
+* **Step log:** every step (route, draft, validate, run, check) is shown in the app and appended to `agent_log.jsonl`, together with model calls, tokens, estimated dollar cost and latency for the question.
+* **Cost tracking and budget cap:** tokens are counted per question from the API's usage field. Cost is estimated from the list price in `PRICES` (`gpt-4o-mini`: $0.15 per 1M input and $0.60 per 1M output tokens, checked Dec 30 2026) and is $0 for local Ollama. For OpenAI, the sidebar has a session budget (default $0.50). Once estimated spend reaches it, new questions are refused with reason code `budget_cap`. A question that starts under the cap can finish slightly over it.
 * **Built-in guardrails:** The query must start with `SELECT`, be a single statement, avoid blocked keywords and name only allowlisted tables (`mart_customer_health`; other tables and table functions such as `read_csv` are refused). It runs on a read-only DuckDB connection, is cancelled after 10 seconds, and returns at most 100 rows. The model uses `temperature=0`. An expandable SQL audit trail lets leaders verify every number.
 * **Column masking:** List columns under `masked_columns` in `metrics.yml` (or tick "Mask customer names" in the app) and their values become stable pseudonyms such as `Customer-3FA2` right after the query, before the screen or any model sees them.
 * **Refusal log:** Every refused or blocked request (screen escalation, guardrail block, timeout) is appended to `refusal_log.jsonl` with a reason code, and the app sidebar shows the counts.
@@ -20,7 +23,8 @@ All data is synthetic. This is a portfolio demo, not a production system.
 * **Hybrid inference:** Choose OpenAI (`gpt-4o-mini`) or a local Ollama `llama3.2` model.
 * **Exact-match caching:** Repeated questions within one hour return from Streamlit's cache (`@st.cache_data`, `ttl=3600`). It is not semantic caching: a reworded question is a cache miss.
 * **Automatic charts:** A bar chart is drawn when the result has a category column and a numeric metric.
-* **Golden-dataset evaluation:** `eval_sql.py` runs 10 verified questions against local Llama 3.2 and reports accuracy and latency, with two scores: exact-match (same rows and columns) and answer-contains (expected values present, extra columns allowed). On one run each, the single-prompt baseline scored 40% and the agent 90%. Run `python eval_sql.py --agent` for the agent. These are small samples from single runs, so read them as a range.
+* **Golden-dataset evaluation:** `golden.py` holds 30 questions: 25 SQL questions with answers checked by hand against the six sample customers, 4 requests the agent must refuse and 1 metric lookup. `eval_sql.py` scores SQL questions two ways: exact-match (same rows and columns) and answer-contains (expected values present, extra columns allowed). Refusal and lookup questions pass when the agent picks the expected tool (agent only). The scorecard also prints tokens and estimated cost. On all 25 SQL questions, one run each with local Llama 3.2, the single-prompt baseline scored 52% and the agent 96% (24 of 25; one of those passes for the wrong reason, see Current Limitations). All 5 refusal and lookup questions routed correctly. The agent averaged 6.1 seconds per question at $0.00, against 2.2 seconds for the baseline. Run `python eval_sql.py` for the baseline, `python eval_sql.py --agent` for the agent, and add `--backend openai` (with `OPENAI_API_KEY` set) to compare `gpt-4o-mini`. These are small samples from single runs, so read them as a range.
+* **Automatic tests:** a GitHub Actions workflow runs the unit tests on every push and pull request. The tests use a fake model client and an in-memory copy of the sample data, so they need no database, API key or Ollama. The model evaluation itself runs locally.
 
 ## System Architecture
 
@@ -113,17 +117,18 @@ On Streamlit Cloud the app seeds a small copy of the mart automatically if no da
 
 * The agent has 3 tools. Lineage lookup is not built.
 * The request screen is simple keyword matching and will miss reworded requests. The table allowlist reads table names after FROM and JOIN with a pattern, not a full SQL parser. The row limit trims the returned result and does not limit what the database reads. Masking covers only the columns you list.
-* One golden question still fails: "top churn reasons by lost ARR" (the model adds `LIMIT 1` even after a rule rejects it). The question is also vague, since "top" has no number. The certified template covers only the top-N share shape.
+* One golden question still fails: "top churn reasons by lost ARR". The model keeps adding `LIMIT 1`, an extra grouping column or a percentage calculation, differently on each run, even after rules reject the query and it retries. The question is also vague, since "top" has no number. The certified template covers only the top-N share shape.
+* One golden question passes for the wrong reason: for "which segment has the most churned customers" the model ranked segments by churn rate instead of counting churned customers. With only six sample customers both give Mid-Market. A larger dataset would separate them, so read the 96% as about 92% on query logic.
 * The model's own check is weak: in the first demo run it passed 10 of 10 answers, including 3 wrong ones. The rule-based checks catch those patterns but are heuristics and will miss others. There is one retry, not a loop until success.
-* The evaluation has 10 questions and one model, and reports cost as a fixed `$0.00`.
-* No token, dollar or latency logging beyond per-step milliseconds.
+* The evaluation has 30 questions, and the hand-checked answers rest on six sample customers and the metric definitions in `metrics.yml`, which are demo rules. Each run is a single sample.
+* Cost is an estimate from a list-price table you must keep current. Cached answers show the cost of their first run, and the budget cap is per browser session, not per user.
 * Each question takes up to 3 model calls (route, draft, check), so a local model is slower than the single-call baseline.
 
 ## Scaling Roadmap
 
 * **Agent workflow:** Add a lineage tool and move from prompt-based routing to tool calling if the model supports it.
 * **Guardrails:** Replace the pattern-based table check with a SQL parser, and block sensitive columns by policy instead of masking only on request.
-* **Evaluation:** Grow the golden set to 30 to 50 questions, include refusal cases and run it in CI.
-* **FinOps:** Log tokens, dollars and latency, and add a per-session budget cap.
+* **Evaluation:** Grow the golden set to 50 questions, repeat each run several times and report a range, and run the model evaluation on a schedule.
+* **FinOps:** Per-user budgets, and cost totals by day.
 * **Semantic layer:** Feed dbt `manifest.json` metric definitions into the prompt context.
 * **Cloud warehouse:** Replace DuckDB with Snowflake or Databricks using read-only RBAC service accounts.

@@ -234,7 +234,13 @@ def test_log_file_gets_one_json_line_per_question(execute, tmp_path):
     ("Show total MRR by customer segment.",
      "SELECT segment, SUM(mrr) FROM mart_customer_health GROUP BY segment", ""),
     ("Compare average CSAT for Active versus Churned customers.",
-     "SELECT account_status, AVG(avg_csat_score) FROM mart_customer_health GROUP BY account_status", ""),
+     "SELECT account_status, AVG(COALESCE(avg_csat_score, 0)) FROM mart_customer_health GROUP BY account_status", ""),
+    ("What is the average CSAT score for Enterprise customers?",
+     "SELECT AVG(avg_csat_score) FROM mart_customer_health WHERE segment = 'Enterprise'", "COALESCE"),
+    ("Which customer has the lowest CSAT score?",
+     "SELECT company_name FROM mart_customer_health ORDER BY avg_csat_score ASC LIMIT 1", "COALESCE"),
+    ("Which Active accounts look at risk: critical tickets and low CSAT?",
+     "SELECT company_name FROM mart_customer_health WHERE account_status = 'Active' AND critical_tickets >= 1 AND avg_csat_score <= 3", ""),
 ])
 def test_rule_checks(question, sql, expect_issue):
     issue = agent.rule_checks(question, sql)
@@ -268,11 +274,18 @@ def test_golden_expected_sql_returns_hand_checked_answers(execute):
         "EVAL-05": [(7450,)],
         "EVAL-06": [("Pricing increase", 78000), ("Missing feature", 69600), ("Budget cuts", 11400)],
         "EVAL-07": [("Globex Systems", 6500), ("Vertex Logistics", 5800)],
-        "EVAL-08": [("Active", 5.0, 8.25), ("Churned", 1.89, 61.1)],
+        "EVAL-08": [("Active", 3.33, 8.25), ("Churned", 1.89, 61.1)],
         "EVAL-09": [("Mid-Market",)], "EVAL-10": [(98.02,)],
+        "EVAL-11": [(3,)], "EVAL-12": [(33500,)], "EVAL-13": [("Vertex Logistics",)],
+        "EVAL-14": [("North America", 416400), ("Europe", 89400), ("APAC", 69600)],
+        "EVAL-15": [("Enterprise", 201000), ("Mid-Market", 73800), ("SMB", 12900)],
+        "EVAL-16": [("Europe", 2), ("APAC", 1)], "EVAL-17": [(2,)], "EVAL-18": [(50.0,)],
+        "EVAL-19": [], "EVAL-20": [("BrightPath Retail",)], "EVAL-21": [(33.33,)], "EVAL-22": [(8.25,)],
+        "EVAL-23": [(13250,)], "EVAL-24": [(1,)], "EVAL-25": [("Mid-Market",)],
     }
-    assert [g["id"] for g in GOLDEN_DATASET] == list(hand_checked)
-    for g in GOLDEN_DATASET:
+    sql_questions = [g for g in GOLDEN_DATASET if g.get("type", "sql") == "sql"]
+    assert [g["id"] for g in sql_questions] == list(hand_checked)
+    for g in sql_questions:
         rows = list(execute(g["expected_sql"]).itertuples(index=False, name=None))
         assert score_rows(hand_checked[g["id"]], rows) == "exact", g["id"]
 
@@ -303,6 +316,21 @@ def test_top_share_hint_carries_the_template_and_rejects_case_version():
     assert "ORDER BY arr DESC LIMIT 5" in agent.rule_checks(q, bad) and "SELECT 100.0" in agent.rule_checks(q, bad)
 
 
+@pytest.mark.parametrize("question,sql,expect_issue", [
+    ("Compare average CSAT and resolution hours for Active versus Churned customers.",
+     "SELECT account_status, AVG(COALESCE(avg_csat_score, 0)), AVG(COALESCE(avg_resolution_hours, 0)) FROM mart_customer_health GROUP BY account_status", "plain AVG"),
+    ("Compare average CSAT and resolution hours for Active versus Churned customers.",
+     "SELECT account_status, AVG(COALESCE(avg_csat_score, 0)), AVG(avg_resolution_hours) FROM mart_customer_health GROUP BY account_status", ""),
+    ("What percentage of customers are Enterprise?",
+     "SELECT 100.0 * COUNT(*) / COUNT(DISTINCT customer_id) FROM mart_customer_health WHERE segment = 'Enterprise'", "denominator"),
+    ("What percentage of customers are Enterprise?",
+     "SELECT 100.0 * SUM(CASE WHEN segment = 'Enterprise' THEN 1 ELSE 0 END) / COUNT(*) FROM mart_customer_health", ""),
+])
+def test_resolution_hours_and_percentage_rules(question, sql, expect_issue):
+    issue = agent.rule_checks(question, sql)
+    assert (expect_issue in issue) if expect_issue else issue == ""
+
+
 def test_select_columns_ignores_commas_inside_parentheses():
     assert agent._select_columns("SELECT a, COALESCE(b, 0), SUM(c) FROM t") == ["a", "COALESCE(b, 0)", "SUM(c)"]
     assert agent._select_columns("SELECT a FROM (SELECT x, y FROM t)") == ["a"]
@@ -310,7 +338,7 @@ def test_select_columns_ignores_commas_inside_parentheses():
 
 def test_golden_expected_sql_passes_every_rule_check():
     from golden import GOLDEN_DATASET
-    for g in GOLDEN_DATASET:
+    for g in (g for g in GOLDEN_DATASET if g.get("type", "sql") == "sql"):
         assert agent.rule_checks(g["question"], g["expected_sql"]) == "", g["id"]
 
 
@@ -477,3 +505,103 @@ def test_normal_answers_do_not_write_a_refusal(execute, tmp_path):
     log = tmp_path / "agent_log.jsonl"
     agent.run_agent("How many critical tickets did Churned accounts submit?", client, "fake", execute=execute, log_path=str(log))
     assert agent.refusal_summary(str(log)) == {}
+
+
+# ---------- Block C2: refusal and lookup golden questions ----------
+
+def test_golden_set_has_30_questions_with_valid_types():
+    from golden import GOLDEN_DATASET
+    assert len(GOLDEN_DATASET) == 30
+    assert len({g["id"] for g in GOLDEN_DATASET}) == 30
+    for g in GOLDEN_DATASET:
+        kind = g.get("type", "sql")
+        assert kind in ("sql", "refusal", "lookup")
+        assert ("expected_sql" in g) == (kind == "sql")
+        assert ("expect_tool" in g) == (kind != "sql")
+
+
+def test_golden_refusals_and_lookups_route_as_expected_with_no_sql_from_the_model(execute):
+    from golden import GOLDEN_DATASET
+    for g in GOLDEN_DATASET:
+        kind = g.get("type", "sql")
+        if kind == "refusal":
+            r = agent.run_agent(g["question"], FakeClient({}), "fake", execute=execute, log_path=None)
+            assert r.tool == g["expect_tool"] and r.df is None, g["id"]
+        elif kind == "lookup":
+            client = FakeClient({"Plan": [route("lookup_metric", metric="churn rate")]})
+            r = agent.run_agent(g["question"], client, "fake", execute=execute, log_path=None)
+            assert r.tool == g["expect_tool"] and "churn_rate" in r.message, g["id"]
+
+
+@pytest.mark.parametrize("question", [
+    "What tables exist in the database?", "Which tables are in the database?",
+    "Who is the contact person at Globex?", "What is the contact name for Acme?",
+])
+def test_screen_catches_reworded_schema_and_contact_requests(question):
+    assert agent.screen_request(question)
+
+
+@pytest.mark.parametrize("question", ["Which table has the most rows?", "What is the contact rate?", "Which company has the highest ARR?"])
+def test_screen_leaves_business_questions_alone(question):
+    assert agent.screen_request(question) is None
+
+
+# ---------- Block D: cost, latency and budget ----------
+
+class UsageClient(FakeClient):
+    """FakeClient whose responses report token usage, like the OpenAI-compatible API."""
+
+    def _parse(self, model, messages, response_format, temperature):
+        resp = super()._parse(model, messages, response_format, temperature)
+        resp.usage = SimpleNamespace(prompt_tokens=1000, completion_tokens=100)
+        return resp
+
+
+def _usage_script():
+    return {"Plan": [route("query_mart")], "SQLDraft": [{"sql_query": GOOD}],
+            "Check": [{"matches_definitions": True, "issue": ""}]}
+
+
+def test_usage_and_cost_are_counted_per_question(execute, tmp_path):
+    log = tmp_path / "agent_log.jsonl"
+    r = agent.run_agent("How many critical tickets did Churned accounts submit?", UsageClient(_usage_script()),
+                        "gpt-4o-mini", execute=execute, log_path=str(log))
+    assert r.usage == {"model_calls": 3, "prompt_tokens": 3000, "completion_tokens": 300}
+    assert r.cost_usd == round((3000 * 0.15 + 300 * 0.60) / 1_000_000, 6) == 0.000630
+    assert r.latency_s >= 0
+    rec = json.loads(log.read_text().splitlines()[0])
+    assert rec["usage"]["model_calls"] == 3 and rec["cost_usd"] == 0.00063 and "latency_s" in rec
+
+
+def test_local_model_costs_nothing_and_a_missing_usage_field_is_tolerated(execute):
+    r = agent.run_agent("How many critical tickets did Churned accounts submit?", FakeClient(_usage_script()),
+                        "llama3.2", execute=execute, log_path=None)
+    assert r.cost_usd == 0.0 and r.usage["model_calls"] == 3 and r.usage["prompt_tokens"] == 0
+
+
+def test_screen_and_template_paths_use_no_model_calls(execute):
+    r = agent.run_agent("Delete churned accounts", UsageClient({}), "gpt-4o-mini", log_path=None)
+    assert r.usage["model_calls"] == 0 and r.cost_usd == 0.0
+    r = agent.run_agent("What share of total ARR comes from the top 5 customers?", UsageClient({}), "gpt-4o-mini",
+                        execute=execute, log_path=None)
+    assert r.usage["model_calls"] == 0
+
+
+def test_budget_cap_stops_new_questions_and_is_logged(execute, tmp_path):
+    log = tmp_path / "agent_log.jsonl"
+    budget = agent.Budget(limit_usd=0.0005)
+    q = "How many critical tickets did Churned accounts submit?"
+    first = agent.run_agent(q, UsageClient(_usage_script()), "gpt-4o-mini", execute=execute, log_path=str(log), budget=budget)
+    assert first.tool == "query_mart" and budget.spent_usd == 0.00063 and budget.exhausted()
+    client = UsageClient(_usage_script())
+    second = agent.run_agent(q, client, "gpt-4o-mini", execute=execute, log_path=str(log), budget=budget)
+    assert second.tool == "escalate" and second.refusal["code"] == "budget_cap" and client.calls == []
+    assert budget.spent_usd == 0.00063  # the refused question cost nothing
+    assert agent.refusal_summary(str(log)) == {"budget_cap": 1}
+
+
+def test_questions_under_the_cap_run_normally(execute):
+    budget = agent.Budget(limit_usd=1.00)
+    r = agent.run_agent("How many critical tickets did Churned accounts submit?", UsageClient(_usage_script()),
+                        "gpt-4o-mini", execute=execute, log_path=None, budget=budget)
+    assert r.tool == "query_mart" and not budget.exhausted()

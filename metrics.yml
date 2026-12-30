@@ -33,8 +33,8 @@ metrics:
     notes: Per-customer count. For "how many critical tickets" across customers use SUM(critical_tickets), never total_tickets.
   avg_csat_score:
     description: Average customer satisfaction score from support tickets, 1 to 5, stored per customer.
-    sql: AVG(avg_csat_score)
-    notes: NULL for customers with no tickets. AVG ignores NULLs, so those customers are excluded from the average.
+    sql: AVG(COALESCE(avg_csat_score, 0))
+    notes: A customer with no tickets has no survey score. This demo counts that customer as 0, so it is included in averages and rankings (a Customer Success decision, not a statistical fact). Always write COALESCE(avg_csat_score, 0).
   avg_resolution_hours:
     description: Average hours to resolve a customer's support tickets, stored per customer.
     sql: AVG(avg_resolution_hours)
@@ -53,6 +53,8 @@ rules:
   - Use each metric's own column. Critical tickets come from critical_tickets, never total_tickets.
   - account_status is exactly 'Active' or 'Churned'. segment is 'Enterprise', 'Mid-Market' or 'SMB'. region is 'North America', 'Europe' or 'APAC'.
   - For a breakdown by segment, region or status, add GROUP BY on that column and return it with the metric.
+  - CSAT: a customer with no tickets counts as 0. Write AVG(COALESCE(avg_csat_score, 0)) and rank with ORDER BY COALESCE(avg_csat_score, 0). Never leave avg_csat_score bare inside AVG or ORDER BY. This applies to CSAT only. Resolution hours use plain AVG(avg_resolution_hours), and customers with no tickets are left out of that average.
+  - For a percentage or share of customers, keep every customer in the denominator with 100.0 * SUM(CASE WHEN <condition> THEN 1 ELSE 0 END) / COUNT(*). Do not put the condition in WHERE.
   - Use the unit the question names: ARR questions use the arr column, MRR questions use the mrr column.
   - When the question asks which companies or customers, return company_name together with the requested values.
   - When comparing groups (Active versus Churned, one segment versus another), GROUP BY the grouping column and return it with each metric. Active versus Churned groups by account_status, never by company_name. Apply a metric's filter (such as at_risk_account) only when the question asks for it.
@@ -83,3 +85,9 @@ examples:
     sql: SELECT 100.0 * SUM(mrr) / (SELECT SUM(mrr) FROM mart_customer_health) FROM (SELECT mrr FROM mart_customer_health ORDER BY mrr DESC LIMIT 3)
   - question: Compare average ticket counts for Active versus Churned customers.
     sql: SELECT account_status, AVG(total_tickets) FROM mart_customer_health GROUP BY account_status
+  - question: Which customer has the highest CSAT score?
+    sql: SELECT company_name FROM mart_customer_health ORDER BY COALESCE(avg_csat_score, 0) DESC LIMIT 1
+  - question: Compare average CSAT and resolution time for Enterprise versus SMB customers.
+    sql: SELECT segment, AVG(COALESCE(avg_csat_score, 0)), AVG(avg_resolution_hours) FROM mart_customer_health WHERE segment IN ('Enterprise', 'SMB') GROUP BY segment
+  - question: What share of customers are in APAC?
+    sql: SELECT 100.0 * SUM(CASE WHEN region = 'APAC' THEN 1 ELSE 0 END) / COUNT(*) FROM mart_customer_health
