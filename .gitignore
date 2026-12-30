@@ -3,3 +3,5 @@ __pycache__/
 *.duckdb
 *.duckdb.wal
 .env
+agent_log.jsonl
+.pytest_cache/
