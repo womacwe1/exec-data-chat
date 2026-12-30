@@ -50,6 +50,23 @@ flowchart LR
     end
 ```
 
+## How It Fails Safely
+
+A question passes through several layers. Each one stops a different kind of failure, and each stop is visible in the app, in `agent_log.jsonl` and (for refusals) in `refusal_log.jsonl` with a reason code.
+
+| When | What goes wrong | What the agent does | Reason code |
+| --- | --- | --- | --- |
+| Before any model call | Estimated spend has reached the session budget (OpenAI backend) | Refuses new questions until the session resets | `budget_cap` |
+| Before any model call | The request asks to change data, expose personal or contact details, or explore the database | Escalates to a human data steward | `destructive_request`, `personal_data_request`, `schema_probe` |
+| Routing | The model decides the request is out of scope, or asks about a metric with no governed definition | Escalates | `model_routed`, `no_definition` |
+| Before running SQL | The SQL is not a single SELECT, uses a blocked keyword, or names a table outside the allowlist | Blocks it and shows the reason | `guardrail` |
+| Running SQL | The query runs longer than 10 seconds | Cancels it and does not retry | `timeout` |
+| Running SQL | The result is large | Returns at most 100 rows and says so | none (noted on screen) |
+| After running SQL | Customer names are sensitive | Masks listed columns before the screen or any model sees them | none (shown on screen) |
+| Checking the answer | The result breaks a rule (wrong unit, wrong grouping, extra columns) or the model's review disagrees with the metric definitions | Retries once with the previous SQL and the problem. If it is still flagged, returns the answer with a visible warning | none (`check_passed` is false in the log) |
+
+What it does not do: the agent never rewrites or hides a failed check, and it never runs a model-written query on a table outside the allowlist. Known weak spots are in Current Limitations.
+
 ## Data Model
 
 The assistant reads `mart_customer_health`, built by the dbt project at https://github.com/womacwe1/customer-health-dbt:
@@ -123,6 +140,21 @@ On Streamlit Cloud the app seeds a small copy of the mart automatically if no da
 * The evaluation has 30 questions, and the hand-checked answers rest on six sample customers and the metric definitions in `metrics.yml`, which are demo rules. Each run is a single sample.
 * Cost is an estimate from a list-price table you must keep current. Cached answers show the cost of their first run, and the budget cap is per browser session, not per user.
 * Each question takes up to 3 model calls (route, draft, check), so a local model is slower than the single-call baseline.
+
+## Decisions Log
+
+| Decision | Why | At enterprise scale |
+| --- | --- | --- |
+| A small agent with 3 tools and one retry, no framework | Every step can be read and explained in an interview | Tool-calling orchestration with tracing and per-step alerts |
+| Metric definitions live in `metrics.yml` and go into the prompt | One source of truth for what ARR or churn rate means, also used by `lookup_metric` | Feed dbt `manifest.json` or a semantic layer into the agent |
+| Deterministic rules before and after the model (screen, rule checks) | In the first demo run the model's own check passed 3 wrong answers out of 10 | A policy engine and a real SQL parser instead of keyword and pattern rules |
+| A certified template for share-of-top-N questions | The 3B local model could not write that query after two retries | A catalogue of certified queries for the highest-value questions |
+| Read-only DuckDB, table allowlist, 100-row cap, 10-second timeout | Several independent limits, so one failing does not expose the data | Read-only service accounts with RBAC, warehouse resource monitors, row-level security |
+| Mask names before the model sees results | With a cloud model, data leaves the machine | Dynamic data masking in the warehouse, and a model gateway approved by security |
+| Report two scores (exact and answer-contains) and read the generated SQL | Extra columns hid real differences, and one answer passed for the wrong reason | Larger golden sets, repeated runs reported as a range, human review of a sample |
+| No tickets counts as CSAT 0 | A business decision by the metric owner. The averages and rankings change with it | Put the rule in the dbt mart, owned and versioned by Customer Success |
+| Local Llama 3.2 by default, OpenAI optional with a budget cap | $0 and private by default, with a cost limit when a cloud model is used | An approved model gateway with per-team budgets |
+| Cost estimated from a list-price table | Simple and visible, and it warns when the table needs updating | Read cost from the provider's billing API |
 
 ## Scaling Roadmap
 
