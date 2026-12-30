@@ -7,9 +7,12 @@ Logging: every step is recorded on the result and appended to agent_log.jsonl.
 
 Kept deliberately small: no agent framework, three tools, one retry.
 """
+import hashlib
 import json
 import re
+import threading
 import time
+from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal, Optional
@@ -22,6 +25,9 @@ DB_PATH = "business_data.duckdb"
 METRICS_PATH = "metrics.yml"
 LOG_PATH = "agent_log.jsonl"
 MAX_ATTEMPTS = 2  # first draft plus one retry
+ALLOWED_TABLES = {"mart_customer_health"}
+MAX_ROWS = 100            # most rows ever returned to the screen or to a model
+QUERY_TIMEOUT_S = 10      # a running query is cancelled after this many seconds
 
 SCHEMA_CONTEXT = """
 Table: mart_customer_health (one row per customer)
@@ -70,6 +76,9 @@ class AgentResult:
     attempts: int = 0
     check_passed: Optional[bool] = None
     steps: list = field(default_factory=list)
+    truncated: bool = False
+    masked: list = field(default_factory=list)
+    refusal: Optional[dict] = None  # {'code': ..., 'detail': ...} when the request was refused or blocked
 
 
 class GuardrailError(ValueError):
@@ -106,15 +115,24 @@ def format_definitions(metrics):
     return "\n".join(lines)
 
 
-# ---------- guardrails (Phase 2 adds a table allowlist, row limit and timeout) ----------
+# ---------- guardrails ----------
 
 _BLOCKED = re.compile(
     r"\b(insert|update|delete|drop|alter|create|attach|detach|copy|pragma|install|load|export|import)\b",
     re.IGNORECASE,
 )
+_FN_FROM = re.compile(r"\b(?:extract|substring|trim|overlay)\s*\([^()]*\)", re.IGNORECASE)
+_TABLE_REF = re.compile(r"\b(?:from|join)\s+([\"\w.]+)", re.IGNORECASE)
+_COMMA_JOIN = re.compile(r"\bfrom\s+[\"\w.]+(?:\s+(?:as\s+)?\w+)?\s*,", re.IGNORECASE)
 
 
-def validate_sql(sql):
+def referenced_tables(sql):
+    """Table names after FROM or JOIN, lower-cased. A table function such as read_csv( counts as a table."""
+    body = _FN_FROM.sub("", sql)
+    return [m.group(1).strip('"').lower() for m in _TABLE_REF.finditer(body)]
+
+
+def validate_sql(sql, allowed_tables=ALLOWED_TABLES):
     cleaned = sql.strip().rstrip(";").strip()
     if not cleaned.upper().startswith("SELECT"):
         raise GuardrailError("Only read-only SELECT queries are permitted.")
@@ -123,18 +141,53 @@ def validate_sql(sql):
     hit = _BLOCKED.search(cleaned)
     if hit:
         raise GuardrailError(f"Blocked keyword in query: {hit.group(0)}.")
+    for table in referenced_tables(cleaned):
+        if table not in allowed_tables:
+            raise GuardrailError(f"Table '{table}' is not on the allowlist ({', '.join(sorted(allowed_tables))}).")
+    if _COMMA_JOIN.search(_FN_FROM.sub("", cleaned)):
+        raise GuardrailError("Comma-separated tables are not permitted.")
     return cleaned
+
+
+def apply_masking(df, masked_columns):
+    """Replace each masked column's values with a stable pseudonym such as Customer-3FA2.
+    Runs right after the query, so neither the screen nor a model ever sees the real values."""
+    done = []
+    for col in masked_columns or []:
+        if col in df.columns:
+            df[col] = df[col].map(lambda v: "Customer-" + hashlib.sha1(str(v).encode()).hexdigest()[:4].upper())
+            done.append(col)
+    return df, done
+
+
+def limit_rows(df, max_rows=MAX_ROWS):
+    if len(df) > max_rows:
+        return df.head(max_rows).copy(), True
+    return df, False
 
 
 # ---------- tool: query_mart ----------
 
-def duckdb_executor(sql, db_path=DB_PATH):
+def duckdb_executor(sql, db_path=DB_PATH, timeout=QUERY_TIMEOUT_S):
     import duckdb  # imported here so the logic can be tested without DuckDB
 
     con = duckdb.connect(db_path, read_only=True)
+    timed_out = threading.Event()
+
+    def _cancel():
+        timed_out.set()
+        con.interrupt()
+
+    timer = threading.Timer(timeout, _cancel)
+    timer.start()
     try:
         return con.execute(sql).df()
+    except Exception:
+        if timed_out.is_set():
+            raise TimeoutError(f"Query exceeded {timeout} seconds and was cancelled.")
+        raise
     finally:
+        timer.cancel()
         con.close()
 
 
@@ -342,7 +395,7 @@ def certified_template(question):
     return None
 
 
-def _do_template(question, name, sql, execute, steps):
+def _do_template(question, name, sql, execute, steps, masked=()):
     """Run a certified template. Returns an AgentResult, or None to fall back to the model."""
     t = time.time()
     try:
@@ -350,9 +403,11 @@ def _do_template(question, name, sql, execute, steps):
     except Exception as err:
         _step(steps, "certified_template", t, template=name, error=str(err))
         return None
-    _step(steps, "certified_template", t, template=name, rows=len(df))
+    df, cut = limit_rows(df)
+    df, done = apply_masking(df, masked)
+    _step(steps, "certified_template", t, template=name, rows=len(df), truncated=cut, masked=done)
     return AgentResult(question=question, tool="query_mart", sql=sql, df=df, attempts=1,
-                       check_passed=True, steps=steps)
+                       check_passed=True, steps=steps, truncated=cut, masked=done)
 
 
 # ---------- the agent loop ----------
@@ -361,8 +416,9 @@ def _step(steps, name, started, **fields):
     steps.append({"step": name, "ms": round((time.time() - started) * 1000), **fields})
 
 
-def run_agent(question, client, model, execute=duckdb_executor, metrics=None, log_path=LOG_PATH):
+def run_agent(question, client, model, execute=duckdb_executor, metrics=None, log_path=LOG_PATH, masked_columns=None):
     metrics = metrics or load_metrics()
+    masked = list(masked_columns) if masked_columns is not None else list(metrics.get("masked_columns") or [])
     steps = []
 
     # 0. Screen: rule-based refusals before any model call.
@@ -376,7 +432,7 @@ def run_agent(question, client, model, execute=duckdb_executor, metrics=None, lo
     # 0b. Certified template: governed SQL for shapes the model cannot write reliably.
     template = certified_template(question)
     if template:
-        result = _do_template(question, template[0], template[1], execute, steps)
+        result = _do_template(question, template[0], template[1], execute, steps, masked)
         if result:
             _write_log(log_path, result)
             return result
@@ -394,7 +450,7 @@ def run_agent(question, client, model, execute=duckdb_executor, metrics=None, lo
     elif plan.tool == "escalate":
         result = _do_escalate(question, plan.reason, steps, code="model_routed")
     else:
-        result = _do_query(question, client, model, execute, metrics, steps)
+        result = _do_query(question, client, model, execute, metrics, steps, masked)
 
     _write_log(log_path, result)
     return result
@@ -416,10 +472,11 @@ def _do_escalate(question, reason, steps, code="model_routed"):
     t = time.time()
     message = f"This request was routed to a human data steward ({code}): {reason}."
     _step(steps, "escalate", t, reason=reason, reason_code=code)
-    return AgentResult(question=question, tool="escalate", message=message, steps=steps)
+    return AgentResult(question=question, tool="escalate", message=message, steps=steps,
+                       refusal={"code": code, "detail": reason})
 
 
-def _do_query(question, client, model, execute, metrics, steps):
+def _do_query(question, client, model, execute, metrics, steps, masked=()):
     result = AgentResult(question=question, tool="query_mart", steps=steps)
     user_message = question
     last_sql, last_error, last_issue = None, "", ""
@@ -438,20 +495,29 @@ def _do_query(question, client, model, execute, metrics, steps):
             _step(steps, "validate", t, attempt=attempt, passed=False, error=str(err))
             result.sql, result.df = draft.sql_query, None
             result.message = f"Blocked by guardrail: {err}"
+            result.refusal = {"code": "guardrail", "detail": str(err)}
             return result
         _step(steps, "validate", t, attempt=attempt, passed=True)
 
         t = time.time()
         try:
             df = execute(sql)
+        except TimeoutError as err:  # a slow query is not retried
+            _step(steps, "run", t, attempt=attempt, error=str(err))
+            result.sql, result.df, result.message = sql, None, str(err)
+            result.refusal = {"code": "timeout", "detail": str(err)}
+            return result
         except Exception as err:  # SQL errors go back to the model once
             _step(steps, "run", t, attempt=attempt, error=str(err))
             hint = rule_checks(question, sql)
             user_message = _retry_message(question, sql, f"it failed with: {err}" + (f" {hint}" if hint else ""))
             last_sql, last_error = sql, str(err)
             continue
-        _step(steps, "run", t, attempt=attempt, rows=len(df))
+        df, cut = limit_rows(df)
+        df, done = apply_masking(df, masked)
+        _step(steps, "run", t, attempt=attempt, rows=len(df), truncated=cut, masked=done)
         result.sql, result.df, result.message = sql, df, ""
+        result.truncated, result.masked = cut, done
 
         t = time.time()
         issue = rule_checks(question, sql)
@@ -482,9 +548,34 @@ def _do_query(question, client, model, execute, metrics, steps):
     return result
 
 
+def refusal_summary(log_path=LOG_PATH):
+    """Counts of refused or blocked requests by code, read from refusal_log.jsonl next to the agent log."""
+    path = Path(log_path).with_name("refusal_log.jsonl")
+    counts = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                code = json.loads(line)["code"]
+            except (ValueError, KeyError):
+                continue
+            counts[code] = counts.get(code, 0) + 1
+    return counts
+
+
+def _write_refusal(log_path, result):
+    record = {"ts": datetime.now().isoformat(timespec="seconds"), "question": result.question, **result.refusal}
+    try:
+        with open(Path(log_path).with_name("refusal_log.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+    except OSError:
+        pass
+
+
 def _write_log(log_path, result):
     if not log_path:
         return
+    if result.refusal:
+        _write_refusal(log_path, result)
     record = {
         "ts": datetime.now().isoformat(timespec="seconds"),
         "question": result.question,
