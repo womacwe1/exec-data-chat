@@ -1,0 +1,18 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The tests use a fake model client and an in-memory SQLite copy of the six sample customers,
+      # so they need no DuckDB, OpenAI key or Ollama.
+      - run: pip install pandas pyyaml pydantic pytest
+      - run: python -m pytest -q

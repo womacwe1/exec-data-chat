@@ -3,7 +3,7 @@ import time
 import streamlit as st
 import duckdb
 import pandas as pd
-from agent import run_agent, make_client, refusal_summary, MAX_ROWS, QUERY_TIMEOUT_S
+from agent import run_agent, make_client, refusal_summary, Budget, MAX_ROWS, QUERY_TIMEOUT_S
 
 st.set_page_config(page_title="Executive Data Assistant", layout="centered")
 st.title("📊 Executive Data Assistant")
@@ -37,6 +37,15 @@ if backend == "Cloud API (OpenAI)":
 else:
     st.sidebar.success("Local Ollama (`llama3.2`) — $0 API cost.")
 
+if "spent_usd" not in st.session_state:
+    st.session_state.spent_usd = 0.0
+budget = None
+if backend == "Cloud API (OpenAI)":
+    limit = st.sidebar.number_input("Session budget (USD)", min_value=0.05, max_value=5.0, value=0.50, step=0.05,
+                                    help="New questions are refused once estimated spend reaches this cap.")
+    budget = Budget(limit)
+    budget.spent_usd = st.session_state.spent_usd
+    st.sidebar.caption(f"Session spend: ${budget.spent_usd:.4f} of ${limit:.2f}")
 st.sidebar.caption("Exact-match query caching enabled (`TTL = 1 hr`).")
 st.sidebar.divider()
 st.sidebar.markdown("**Governance Layer**")
@@ -48,10 +57,10 @@ if _refusals:
 st.sidebar.info("Agent with 3 tools (query_mart, lookup_metric, escalate) on `mart_customer_health`: SQL validated, run on a read-only DuckDB lock, checked against `metrics.yml`.")
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def run_governed_query(user_question: str, selected_backend: str, key: str, mask: bool = False):
+def run_governed_query(user_question: str, selected_backend: str, key: str, mask: bool = False, _budget=None):
     backend_name = "ollama" if selected_backend == "Local Ollama (llama3.2)" else "openai"
     client, model_name = make_client(backend_name, key)
-    return run_agent(user_question, client, model_name, masked_columns=["company_name"] if mask else None)
+    return run_agent(user_question, client, model_name, masked_columns=["company_name"] if mask else None, budget=_budget)
 
 question = st.text_input("What would you like to know?", placeholder="e.g., Compare total ARR and critical tickets by account status")
 
@@ -62,8 +71,10 @@ if st.button("Run Analysis") and question:
         start_time = time.time()
         try:
             with st.spinner("Running governed agent..."):
-                result = run_governed_query(question.strip(), backend, api_key, mask_names)
+                result = run_governed_query(question.strip(), backend, api_key, mask_names, _budget=budget)
             elapsed = round(time.time() - start_time, 3)
+            if budget is not None:
+                st.session_state.spent_usd = budget.spent_usd
 
             st.caption(f"Tool used: **{result.tool}** | completed in {elapsed}s (cached questions return in < 0.01s)")
 
@@ -91,6 +102,10 @@ if st.button("Run Analysis") and question:
             else:
                 st.warning(result.message)
 
+            u = result.usage or {}
+            st.caption(f"First run: {u.get('model_calls', 0)} model calls, "
+                       f"{u.get('prompt_tokens', 0)} tokens in / {u.get('completion_tokens', 0)} out, "
+                       f"est. cost ${result.cost_usd:.4f}, {result.latency_s}s")
             if result.sql:
                 with st.expander("View Generated SQL (Governance & Audit Trail)"):
                     st.code(result.sql, language="sql")
