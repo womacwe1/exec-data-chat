@@ -38,7 +38,7 @@ if backend == "Cloud API (OpenAI)":
 else:
     st.sidebar.success("Local Ollama (`llama3.2`) — $0 API cost.")
 
-st.sidebar.caption("Semantic query caching enabled (`TTL = 1 hr`).")
+st.sidebar.caption("Exact-match query caching enabled (`TTL = 1 hr`).")
 st.sidebar.divider()
 st.sidebar.markdown("**Governance Layer**")
 st.sidebar.info("Connected to `mart_customer_health` with Pydantic SQL enforcement & read-only DuckDB lock.")
