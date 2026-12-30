@@ -3,8 +3,7 @@ import time
 import streamlit as st
 import duckdb
 import pandas as pd
-from pydantic import BaseModel
-from openai import OpenAI
+from agent import run_agent, make_client
 
 st.set_page_config(page_title="Executive Data Assistant", layout="centered")
 st.title("📊 Executive Data Assistant")
@@ -41,58 +40,13 @@ else:
 st.sidebar.caption("Exact-match query caching enabled (`TTL = 1 hr`).")
 st.sidebar.divider()
 st.sidebar.markdown("**Governance Layer**")
-st.sidebar.info("Connected to `mart_customer_health` with Pydantic SQL enforcement & read-only DuckDB lock.")
-
-class SQLResponse(BaseModel):
-    sql_query: str
-
-SCHEMA_CONTEXT = """
-Table: mart_customer_health
-Columns:
-- customer_id (INTEGER)
-- company_name (VARCHAR)
-- segment (VARCHAR: 'Enterprise', 'Mid-Market', 'SMB')
-- region (VARCHAR: 'North America', 'Europe', 'APAC')
-- mrr (INTEGER)
-- arr (INTEGER)
-- account_status (VARCHAR: 'Active', 'Churned')
-- churn_reason (VARCHAR)
-- total_tickets (INTEGER)
-- critical_tickets (INTEGER)
-- avg_resolution_hours (FLOAT)
-- avg_csat_score (FLOAT)
-"""
+st.sidebar.info("Agent with 3 tools (query_mart, lookup_metric, escalate) on `mart_customer_health`: SQL validated, run on a read-only DuckDB lock, checked against `metrics.yml`.")
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def run_governed_query(user_question: str, selected_backend: str, key: str):
-    if selected_backend == "Local Ollama (llama3.2)":
-        client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
-        model_name = "llama3.2"
-    else:
-        client = OpenAI(api_key=key)
-        model_name = "gpt-4o-mini"
-
-    prompt = f"Convert the question into a single valid DuckDB SELECT query using ONLY this schema:\n{SCHEMA_CONTEXT}"
-
-    response = client.beta.chat.completions.parse(
-        model=model_name,
-        messages=[
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": user_question}
-        ],
-        response_format=SQLResponse,
-        temperature=0
-    )
-
-    sql_query = response.choices[0].message.parsed.sql_query.strip()
-
-    if not sql_query.upper().lstrip().startswith("SELECT"):
-        raise ValueError("Governance Guardrail Triggered: Only read-only SELECT queries are permitted.")
-
-    con = duckdb.connect("business_data.duckdb", read_only=True)
-    result_df = con.execute(sql_query).df()
-    con.close()
-    return sql_query, result_df
+    backend_name = "ollama" if selected_backend == "Local Ollama (llama3.2)" else "openai"
+    client, model_name = make_client(backend_name, key)
+    return run_agent(user_question, client, model_name)
 
 question = st.text_input("What would you like to know?", placeholder="e.g., Compare total ARR and critical tickets by account status")
 
@@ -102,24 +56,36 @@ if st.button("Run Analysis") and question:
     else:
         start_time = time.time()
         try:
-            with st.spinner("Running governed analysis..."):
-                sql_query, result_df = run_governed_query(question.strip(), backend, api_key)
+            with st.spinner("Running governed agent..."):
+                result = run_governed_query(question.strip(), backend, api_key)
             elapsed = round(time.time() - start_time, 3)
 
-            st.subheader("Results")
-            st.caption(f"Completed in {elapsed}s (cached queries return in < 0.01s)")
-            st.dataframe(result_df, use_container_width=True)
+            st.caption(f"Tool used: **{result.tool}** | completed in {elapsed}s (cached questions return in < 0.01s)")
 
-            cat_cols = result_df.select_dtypes(include=["object", "string", "category"]).columns.tolist()
-            num_cols = result_df.select_dtypes(include=["number"]).columns.tolist()
-            metric_cols = [c for c in num_cols if not c.lower().endswith("_id")]
+            if result.df is not None:
+                st.subheader("Results")
+                if result.check_passed is False:
+                    st.warning(result.message)
+                st.dataframe(result.df, use_container_width=True)
 
-            if len(result_df) > 1 and len(cat_cols) >= 1 and len(metric_cols) >= 1:
-                st.subheader("Visual Summary")
-                chart_df = result_df[[cat_cols[0]] + metric_cols].copy()
-                st.bar_chart(chart_df, x=cat_cols[0], y=metric_cols)
+                cat_cols = result.df.select_dtypes(include=["object", "string", "category"]).columns.tolist()
+                num_cols = result.df.select_dtypes(include=["number"]).columns.tolist()
+                metric_cols = [c for c in num_cols if not c.lower().endswith("_id")]
 
-            with st.expander("View Generated SQL (Governance & Audit Trail)"):
-                st.code(sql_query, language="sql")
+                if len(result.df) > 1 and len(cat_cols) >= 1 and len(metric_cols) >= 1:
+                    st.subheader("Visual Summary")
+                    chart_df = result.df[[cat_cols[0]] + metric_cols].copy()
+                    st.bar_chart(chart_df, x=cat_cols[0], y=metric_cols)
+            elif result.tool == "lookup_metric":
+                st.subheader("Metric definition")
+                st.write(result.message)
+            else:
+                st.warning(result.message)
+
+            if result.sql:
+                with st.expander("View Generated SQL (Governance & Audit Trail)"):
+                    st.code(result.sql, language="sql")
+            with st.expander("Agent steps (route, draft, validate, run, check)"):
+                st.json(result.steps)
         except Exception as e:
             st.error(f"Execution blocked or failed: {e}")

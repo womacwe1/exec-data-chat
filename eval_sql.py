@@ -1,8 +1,16 @@
+import sys
 import time
 import duckdb
 import pandas as pd
 from pydantic import BaseModel
 from openai import OpenAI
+from agent import run_agent
+from scoring import score_rows
+from golden import GOLDEN_DATASET
+
+# python eval_sql.py          -> baseline: one prompt, one SQL query
+# python eval_sql.py --agent  -> the agent (routing, metric definitions, definition check)
+USE_AGENT = "--agent" in sys.argv
 
 # 1. Enforce structured SQL output (prevents conversational chatter from breaking execution)
 class SQLResponse(BaseModel):
@@ -25,76 +33,57 @@ Columns:
 - avg_csat_score (FLOAT)
 """
 
-# 2. Golden Dataset: Verified executive questions + ground-truth SQL
-GOLDEN_DATASET = [
-    {
-        "id": "EVAL-01",
-        "question": "What is the total ARR across all Active accounts?",
-        "expected_sql": "SELECT SUM(arr) FROM mart_customer_health WHERE account_status = 'Active';"
-    },
-    {
-        "id": "EVAL-02",
-        "question": "How many total critical tickets were submitted by Churned accounts?",
-        "expected_sql": "SELECT SUM(critical_tickets) FROM mart_customer_health WHERE account_status = 'Churned';"
-    },
-    {
-        "id": "EVAL-03",
-        "question": "Which company has the highest ARR?",
-        "expected_sql": "SELECT company_name FROM mart_customer_health ORDER BY arr DESC LIMIT 1;"
-    },
-    {
-        "id": "EVAL-04",
-        "question": "What is the average CSAT score for Enterprise customers?",
-        "expected_sql": "SELECT AVG(avg_csat_score) FROM mart_customer_health WHERE segment = 'Enterprise';"
-    },
-    {
-        "id": "EVAL-05",
-        "question": "Total churned MRR in Europe?",
-        "expected_sql": "SELECT SUM(mrr) FROM mart_customer_health WHERE account_status = 'Churned' AND region = 'Europe';"
-    }
-]
+# 2. Golden Dataset lives in golden.py
 
 client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
 con = duckdb.connect("business_data.duckdb", read_only=True)
 
 results = []
 
-print("Running Golden Dataset Evaluation against local Llama 3.2...\n")
+print(f"Running Golden Dataset Evaluation against local Llama 3.2 ({'agent' if USE_AGENT else 'baseline'})...\n")
 
 for test in GOLDEN_DATASET:
     start_time = time.time()
     
-    # Generate SQL with Pydantic schema enforcement
-    response = client.beta.chat.completions.parse(
-        model="llama3.2",
-        messages=[
-            {"role": "system", "content": f"Convert the question into a single DuckDB SELECT query using ONLY this schema:\n{SCHEMA_CONTEXT}"},
-            {"role": "user", "content": test["question"]}
-        ],
-        response_format=SQLResponse,
-        temperature=0
-    )
-    
-    latency = round(time.time() - start_time, 2)
-    generated_sql = response.choices[0].message.parsed.sql_query.strip()
-    
-    # Compare actual query result vs. expected ground truth result
+    if USE_AGENT:
+        agent_result = run_agent(test["question"], client, "llama3.2")
+        generated_sql = agent_result.sql or ""
+        latency = round(time.time() - start_time, 2)
+    else:
+        # Generate SQL with Pydantic schema enforcement
+        response = client.beta.chat.completions.parse(
+            model="llama3.2",
+            messages=[
+                {"role": "system", "content": f"Convert the question into a single DuckDB SELECT query using ONLY this schema:\n{SCHEMA_CONTEXT}"},
+                {"role": "user", "content": test["question"]}
+            ],
+            response_format=SQLResponse,
+            temperature=0
+        )
+        latency = round(time.time() - start_time, 2)
+        generated_sql = response.choices[0].message.parsed.sql_query.strip()
+
+    # Compare the full actual result with the expected ground-truth result
     try:
-        expected_val = con.execute(test["expected_sql"]).fetchone()
-        actual_val = con.execute(generated_sql).fetchone()
-        
-        # Handle float rounding comparisons cleanly
-        if isinstance(expected_val, float) and isinstance(actual_val, float):
-            passed = round(expected_val, 2) == round(actual_val, 2)
+        expected_rows = con.execute(test["expected_sql"]).fetchall()
+        actual_rows = con.execute(generated_sql).fetchall()
+        level = score_rows(expected_rows, actual_rows, ordered=test.get("ordered", False))
+        if level == "exact":
+            status = "PASS"
+        elif level == "contains":
+            status = f"PASS (extra columns; expected {expected_rows[:1]}, got {actual_rows[:1]})"
         else:
-            passed = expected_val == actual_val
-            
-        status = "PASS" if passed else f"FAIL (Expected {expected_val}, Got {actual_val})"
+            status = f"FAIL (Expected {expected_rows[:3]}, Got {actual_rows[:3]})"
     except Exception as e:
-        passed = False
+        level = "fail"
         status = f"SQL ERROR: {e}"
-        
-    results.append({"id": test["id"], "passed": passed, "latency_sec": latency})
+
+    results.append({
+        "id": test["id"],
+        "exact": level == "exact",
+        "contains": level in ("exact", "contains"),
+        "latency_sec": latency,
+    })
     print(f"[{test['id']}] {status} | Latency: {latency}s")
     print(f"   Q: {test['question']}")
     print(f"   Generated SQL: {generated_sql}\n")
@@ -103,9 +92,13 @@ con.close()
 
 # 3. Print Executive Governance & FinOps Scorecard
 eval_df = pd.DataFrame(results)
-accuracy = round(eval_df["passed"].mean() * 100, 1)
+exact_acc = round(eval_df["exact"].mean() * 100, 1)
+contains_acc = round(eval_df["contains"].mean() * 100, 1)
 avg_latency = round(eval_df["latency_sec"].mean(), 2)
+mode = "agent" if USE_AGENT else "baseline"
 
-print("=" * 55)
-print(f"GOVERNANCE SCORECARD | Accuracy: {accuracy}% | Avg Latency: {avg_latency}s | Cost: $0.00")
-print("=" * 55)
+print("=" * 72)
+print(f"GOVERNANCE SCORECARD ({mode}) | Avg Latency: {avg_latency}s | Cost: $0.00")
+print(f"  Exact-match accuracy:      {exact_acc}%  (strict: same rows and columns)")
+print(f"  Answer-contains accuracy:  {contains_acc}%  (expected values present; extra columns allowed)")
+print("=" * 72)

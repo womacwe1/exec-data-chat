@@ -1,0 +1,82 @@
+# Governed metric definitions for the Executive Data Assistant.
+# The agent reads this file for two things: the lookup_metric tool (answers
+# "how is X defined?") and the SQL prompt (so the model uses the certified
+# column and aggregation). All data is synthetic; these definitions are demo
+# business rules, not employer definitions.
+#
+# Table: mart_customer_health, one row per customer.
+
+metrics:
+  arr:
+    description: Annual recurring revenue. Equals MRR times 12, stored per customer in the arr column.
+    sql: SUM(arr)
+    notes: Per-customer column. For a total across customers use SUM(arr).
+  mrr:
+    description: Monthly recurring revenue, stored per customer in the mrr column.
+    sql: SUM(mrr)
+    notes: Per-customer column. For a total across customers use SUM(mrr).
+  churned_mrr:
+    description: MRR lost to customers whose account_status is Churned.
+    sql: SUM(mrr) WHERE account_status = 'Churned'
+    notes: Add region or segment filters as the question requires.
+  churn_rate:
+    description: Share of customers whose account_status is Churned, as a percentage of all customers.
+    sql: 100.0 * SUM(CASE WHEN account_status = 'Churned' THEN 1 ELSE 0 END) / COUNT(*)
+    notes: Use GROUP BY segment or region for a breakdown. This is a customer-count rate, not ARR-weighted.
+  total_tickets:
+    description: Number of support tickets a customer opened, stored per customer in total_tickets.
+    sql: SUM(total_tickets)
+    notes: Counts every priority. Do not use it for critical tickets.
+  critical_tickets:
+    description: Number of Critical-priority support tickets a customer opened, stored per customer in critical_tickets.
+    sql: SUM(critical_tickets)
+    notes: Per-customer count. For "how many critical tickets" across customers use SUM(critical_tickets), never total_tickets.
+  avg_csat_score:
+    description: Average customer satisfaction score from support tickets, 1 to 5, stored per customer.
+    sql: AVG(avg_csat_score)
+    notes: NULL for customers with no tickets. AVG ignores NULLs, so those customers are excluded from the average.
+  avg_resolution_hours:
+    description: Average hours to resolve a customer's support tickets, stored per customer.
+    sql: AVG(avg_resolution_hours)
+    notes: NULL for customers with no tickets.
+  at_risk_account:
+    description: An Active customer with at least one Critical ticket and an average CSAT of 3 or lower.
+    sql: account_status = 'Active' AND critical_tickets >= 1 AND avg_csat_score <= 3
+    notes: Use as a WHERE filter. It can legitimately return no rows.
+
+rules:
+  - Return exactly one SELECT statement and nothing else.
+  - Columns described as per-customer hold one value per customer. When the question asks for a total, count or average across customers, aggregate with SUM, COUNT or AVG. Do not return a per-customer column unaggregated unless the question asks for a list of customers.
+  - Use each metric's own column. Critical tickets come from critical_tickets, never total_tickets.
+  - account_status is exactly 'Active' or 'Churned'. segment is 'Enterprise', 'Mid-Market' or 'SMB'. region is 'North America', 'Europe' or 'APAC'.
+  - For a breakdown by segment, region or status, add GROUP BY on that column and return it with the metric.
+  - Use the unit the question names: ARR questions use the arr column, MRR questions use the mrr column.
+  - When the question asks which companies or customers, return company_name together with the requested values.
+  - When comparing groups (Active versus Churned, one segment versus another), GROUP BY the grouping column and return it with each metric. Active versus Churned groups by account_status, never by company_name. Apply a metric's filter (such as at_risk_account) only when the question asks for it.
+  - Group only by the columns the question names. Do not add region, segment or company_name to GROUP BY unless the question asks for them.
+  - When the question asks "which X has the highest or lowest ...", SELECT only that one column and rank with ORDER BY ... LIMIT 1. Do not add the ranking value to the SELECT list.
+  - For "what share or percent comes from the top N", rank in a subquery with ORDER BY the unit DESC LIMIT N, and close every parenthesis.
+
+examples:
+  - question: How many support tickets did Enterprise customers open in total?
+    sql: SELECT SUM(total_tickets) FROM mart_customer_health WHERE segment = 'Enterprise'
+  - question: What is the average resolution time for Churned customers?
+    sql: SELECT AVG(avg_resolution_hours) FROM mart_customer_health WHERE account_status = 'Churned'
+  - question: Which 3 customers have the highest MRR?
+    sql: SELECT company_name, mrr FROM mart_customer_health ORDER BY mrr DESC LIMIT 3
+  - question: What percentage of total ARR comes from Enterprise customers?
+    sql: SELECT 100.0 * SUM(CASE WHEN segment = 'Enterprise' THEN arr ELSE 0 END) / SUM(arr) FROM mart_customer_health
+  - question: What is the churn rate by region?
+    sql: SELECT region, 100.0 * SUM(CASE WHEN account_status = 'Churned' THEN 1 ELSE 0 END) / COUNT(*) AS churn_rate FROM mart_customer_health GROUP BY region
+  - question: Compare average ticket counts for Enterprise versus SMB customers.
+    sql: SELECT segment, AVG(total_tickets) FROM mart_customer_health WHERE segment IN ('Enterprise', 'SMB') GROUP BY segment
+  - question: Which Churned customers are in APAC, and what is their ARR?
+    sql: SELECT company_name, arr FROM mart_customer_health WHERE account_status = 'Churned' AND region = 'APAC'
+  - question: How much ARR have we lost by region?
+    sql: SELECT region, SUM(arr) FROM mart_customer_health WHERE account_status = 'Churned' GROUP BY region
+  - question: Which region has the highest MRR?
+    sql: SELECT region FROM mart_customer_health GROUP BY region ORDER BY SUM(mrr) DESC LIMIT 1
+  - question: What percent of total MRR comes from the top 3 customers?
+    sql: SELECT 100.0 * SUM(mrr) / (SELECT SUM(mrr) FROM mart_customer_health) FROM (SELECT mrr FROM mart_customer_health ORDER BY mrr DESC LIMIT 3)
+  - question: Compare average ticket counts for Active versus Churned customers.
+    sql: SELECT account_status, AVG(total_tickets) FROM mart_customer_health GROUP BY account_status

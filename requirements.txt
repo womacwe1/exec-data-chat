@@ -3,3 +3,5 @@ duckdb
 openai
 pandas
 pydantic
+pyyaml
+pytest

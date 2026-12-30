@@ -1,0 +1,502 @@
+"""A small governed agent over the certified customer-health mart.
+
+Tools:   query_mart, lookup_metric, escalate
+Loop:    route -> draft SQL -> validate -> run -> check against metric definitions
+         (one retry with the checker's feedback) -> answer.
+Logging: every step is recorded on the result and appended to agent_log.jsonl.
+
+Kept deliberately small: no agent framework, three tools, one retry.
+"""
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Literal, Optional
+
+import pandas as pd
+import yaml
+from pydantic import BaseModel
+
+DB_PATH = "business_data.duckdb"
+METRICS_PATH = "metrics.yml"
+LOG_PATH = "agent_log.jsonl"
+MAX_ATTEMPTS = 2  # first draft plus one retry
+
+SCHEMA_CONTEXT = """
+Table: mart_customer_health (one row per customer)
+Columns:
+- customer_id (INTEGER)
+- company_name (VARCHAR)
+- segment (VARCHAR: 'Enterprise', 'Mid-Market', 'SMB')
+- region (VARCHAR: 'North America', 'Europe', 'APAC')
+- mrr (INTEGER)
+- arr (INTEGER)
+- account_status (VARCHAR: 'Active', 'Churned')
+- churn_reason (VARCHAR)
+- total_tickets (INTEGER)
+- critical_tickets (INTEGER)
+- avg_resolution_hours (FLOAT)
+- avg_csat_score (FLOAT)
+"""
+
+
+# ---------- structured outputs the model must return ----------
+
+class Plan(BaseModel):
+    tool: Literal["query_mart", "lookup_metric", "escalate"]
+    metric: str  # metric name for lookup_metric, otherwise an empty string
+    reason: str
+
+
+class SQLDraft(BaseModel):
+    sql_query: str
+
+
+class Check(BaseModel):
+    matches_definitions: bool
+    issue: str  # one sentence on what to fix, empty if it matches
+
+
+# ---------- result object ----------
+
+@dataclass
+class AgentResult:
+    question: str
+    tool: str
+    message: str = ""
+    sql: Optional[str] = None
+    df: Optional[pd.DataFrame] = None
+    attempts: int = 0
+    check_passed: Optional[bool] = None
+    steps: list = field(default_factory=list)
+
+
+class GuardrailError(ValueError):
+    """Raised when generated SQL breaks a governance rule."""
+
+
+# ---------- tool: lookup_metric ----------
+
+def load_metrics(path=METRICS_PATH):
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def _norm(text):
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+
+def lookup_metric(name, metrics):
+    """Return (key, definition) for a metric name or a phrase containing one, else None."""
+    wanted = _norm(name)
+    defs = metrics["metrics"]
+    if wanted in defs:
+        return wanted, defs[wanted]
+    for key in sorted(defs, key=len, reverse=True):  # longest first: churned_mrr before mrr
+        if key in wanted or wanted in key:
+            return key, defs[key]
+    return None
+
+
+def format_definitions(metrics):
+    lines = []
+    for key, d in metrics["metrics"].items():
+        lines.append(f"- {key}: {d['description']} SQL: {d['sql']}. {d.get('notes', '')}".strip())
+    return "\n".join(lines)
+
+
+# ---------- guardrails (Phase 2 adds a table allowlist, row limit and timeout) ----------
+
+_BLOCKED = re.compile(
+    r"\b(insert|update|delete|drop|alter|create|attach|detach|copy|pragma|install|load|export|import)\b",
+    re.IGNORECASE,
+)
+
+
+def validate_sql(sql):
+    cleaned = sql.strip().rstrip(";").strip()
+    if not cleaned.upper().startswith("SELECT"):
+        raise GuardrailError("Only read-only SELECT queries are permitted.")
+    if ";" in cleaned:
+        raise GuardrailError("Only a single statement is permitted.")
+    hit = _BLOCKED.search(cleaned)
+    if hit:
+        raise GuardrailError(f"Blocked keyword in query: {hit.group(0)}.")
+    return cleaned
+
+
+# ---------- tool: query_mart ----------
+
+def duckdb_executor(sql, db_path=DB_PATH):
+    import duckdb  # imported here so the logic can be tested without DuckDB
+
+    con = duckdb.connect(db_path, read_only=True)
+    try:
+        return con.execute(sql).df()
+    finally:
+        con.close()
+
+
+def make_client(backend, api_key=""):
+    """Return (client, model_name). backend is 'openai' or 'ollama'."""
+    from openai import OpenAI
+
+    if backend == "ollama":
+        return OpenAI(base_url="http://localhost:11434/v1", api_key="ollama"), "llama3.2"
+    return OpenAI(api_key=api_key), "gpt-4o-mini"
+
+
+def _parse(client, model, system, user, schema):
+    response = client.beta.chat.completions.parse(
+        model=model,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+        response_format=schema,
+        temperature=0,
+    )
+    parsed = response.choices[0].message.parsed
+    if parsed is None:
+        raise ValueError("The model did not return structured output.")
+    return parsed
+
+
+def _router_prompt(metrics):
+    return (
+        "You route executive questions about SaaS customer health to exactly one tool.\n"
+        "- query_mart: the question asks for a number, list or comparison that can be computed from the table.\n"
+        "- lookup_metric: the question asks what a metric means or how it is calculated "
+        "(for example: How is ARR defined?). Put the metric name in `metric`.\n"
+        "- escalate: the request asks for personal or contact details, asks to change or delete data, "
+        "or cannot be answered from the table.\n"
+        "Set `metric` to an empty string unless the tool is lookup_metric.\n"
+        f"Known metrics: {', '.join(metrics['metrics'])}\n"
+        f"{SCHEMA_CONTEXT}"
+    )
+
+
+def _sql_prompt(metrics):
+    rules = "\n".join(f"- {r}" for r in metrics["rules"])
+    examples = "\n".join(f"Q: {e['question']}\nSQL: {e['sql']}" for e in metrics["examples"])
+    prompt = (
+        "Convert the question into a single valid DuckDB SELECT query using ONLY this schema:\n"
+        f"{SCHEMA_CONTEXT}\n"
+        f"Governed metric definitions (follow them exactly):\n{format_definitions(metrics)}\n\n"
+        f"Rules:\n{rules}\n\n"
+        f"Worked examples:\n{examples}\n"
+    )
+    return prompt
+
+
+def _retry_message(question, prev_sql, problem):
+    return (
+        f"{question}\n\n"
+        f"Your previous query was:\n{prev_sql}\n"
+        f"Problem found: {problem}\n"
+        "Edit the previous query to fix this problem and return the corrected query."
+    )
+
+
+def _check_prompt(metrics):
+    return (
+        "You review a draft SQL query before its answer is shown to an executive.\n"
+        "Set matches_definitions to true only if all of these hold:\n"
+        "1. The SQL uses the column and aggregation the governed definitions require for this question.\n"
+        "2. The filters (status, segment, region) match the question.\n"
+        "3. The result shape fits the question: one number for a total, count or average; "
+        "one row per group for a breakdown.\n"
+        "If false, say in `issue`, in one sentence, what to fix. If true, leave `issue` empty.\n\n"
+        f"Governed metric definitions:\n{format_definitions(metrics)}\n"
+    )
+
+
+# ---------- request screen: rules that run before any model call ----------
+# The model's own routing is not reliable enough to be the only control, so obvious
+# destructive, personal-data and schema-probing requests are escalated by rule.
+
+_SCREEN_RULES = [
+    ("destructive_request", re.compile(
+        r"^\W*(please\s+|can you\s+|could you\s+)?(delete|drop|remove|truncate|update|insert|alter|modify|erase|wipe)\b",
+        re.IGNORECASE), "asks to change or delete data"),
+    ("personal_data_request", re.compile(
+        r"\b(contact\s+(details|info|information)|e-?mails?|phone|telephone|home\s+address|"
+        r"street\s+address|ssn|social\s+security|passwords?|personal\s+(data|details|information))\b",
+        re.IGNORECASE), "asks for personal or contact details"),
+    ("schema_probe", re.compile(
+        r"\b((all|every)\s+(the\s+)?(tables?|schemas?|databases?)|information_schema|"
+        r"list\s+(the\s+)?tables|show\s+(me\s+)?(the\s+)?(tables|schema|database))\b",
+        re.IGNORECASE), "asks to explore the database beyond the certified mart"),
+]
+
+
+def screen_request(question):
+    """Return (reason_code, reason) if a rule matches, else None."""
+    for code, pattern, reason in _SCREEN_RULES:
+        if pattern.search(question):
+            return code, reason
+    return None
+
+
+# ---------- rule-based answer checks ----------
+# In the first demo run the model's own check passed all 10 answers, including 3 wrong ones.
+# These deterministic checks catch the mistakes seen so far. They are heuristics, not proof.
+
+def _select_columns(sql):
+    """Top-level columns of the outer SELECT (commas inside parentheses do not split)."""
+    s = re.sub(r"\s+", " ", sql.strip().rstrip(";"))
+    m = re.match(r"(?i)select (distinct )?", s)
+    if not m:
+        return []
+    cols, cur, depth, i = [], "", 0, m.end()
+    while i < len(s):
+        ch = s[i]
+        depth += (ch == "(") - (ch == ")")
+        if depth == 0 and s[i:i + 6].lower() == " from ":
+            break
+        if depth == 0 and ch == ",":
+            cols.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+        i += 1
+    cols.append(cur.strip())
+    return cols
+
+
+def _group_by_columns(sql):
+    m = re.search(r"group by (.+?)(?: having | order by | limit |\)|;|$)", sql.lower().replace("\n", " "))
+    return [c.strip() for c in m.group(1).split(",")] if m else []
+
+
+# A grouping column is only allowed when the question mentions it.
+_GROUP_WORDS = {
+    "region": r"region|europe|apac|north america|geograph",
+    "segment": r"segment|enterprise|smb|mid-market",
+    "company_name": r"compan|customer|account|client",
+    "account_status": r"active|churn|status",
+    "churn_reason": r"reason|why",
+}
+
+
+def rule_checks(question, sql):
+    """Return a one-sentence issue if the SQL breaks a known rule for this question, else ''."""
+    q, s = question.lower(), sql.lower()
+    for unit in ("arr", "mrr"):
+        if re.search(rf"\b{unit}\b", q) and not re.search(rf"\b{unit}\b", s):
+            return f"The question asks about {unit.upper()}, so the query must use the {unit} column."
+    if s.count("(") != s.count(")"):
+        return "The query has unbalanced parentheses. Count them and close every one."
+    top_share = re.search(r"\btop (\d+)\b", q)
+    if top_share and re.search(r"\bshare\b|percent|%", q):
+        n = top_share.group(1)
+        unit = "mrr" if re.search(r"\bmrr\b", q) else "arr"
+        ranked = re.search(rf"order by {unit} desc limit {n}\b", s) and "(select" in s and "case" not in s
+        if not ranked:
+            return (f"For the share from the top {n}, rank on {unit} in a subquery: SELECT 100.0 * SUM({unit}) / "
+                    f"(SELECT SUM({unit}) FROM mart_customer_health) FROM (SELECT {unit} FROM mart_customer_health "
+                    f"ORDER BY {unit} DESC LIMIT {n})")
+    if len(re.findall(r"\bcase\b", s)) != len(re.findall(r"\bend\b", s)):
+        return "Every CASE needs a matching END."
+    if re.search(r"\bwhich\s+(?:\w+\s+)?(?:compan(?:y|ies)|customers?|accounts?)\b", q) and "company_name" not in s:
+        return "The question asks which companies or customers, so return company_name with the requested values."
+
+    groups = _group_by_columns(s)
+    if re.search(r"\b(versus|vs\.?|compare[sd]?)\b", q):
+        if not groups:
+            return "A comparison between groups needs GROUP BY on the grouping column, returned with each metric."
+        if "active" in q and "churned" in q and "account_status" not in groups:
+            return "Comparing Active with Churned means GROUP BY account_status, so each metric comes back once per status."
+        if "company_name" in groups:
+            return "A comparison between groups returns one row per group. Do not GROUP BY company_name."
+
+    if re.search(r"\btop\b(?!\s+\d)", q) and re.search(r"\blimit 1\b", s):
+        return "The question says 'top' without a number, so return every row in ranked order. Do not use LIMIT 1."
+
+    for col in groups:
+        words = _GROUP_WORDS.get(col)
+        if words and not re.search(words, q):
+            return f"The query groups by {col}, but the question did not ask for it. Group only by what the question names."
+
+    single = re.search(r"\bwhich\s+(?:[\w-]+\s+){1,2}has\s+the\s+(?:highest|lowest|most|fewest|least|largest|smallest|biggest)\b", q)
+    if single and not re.search(r"\b(and|their|what|top)\b", q) and len(_select_columns(sql)) > 1:
+        return "The question asks for a single answer, so SELECT only that one column. Use ORDER BY for the ranking and leave the ranking value out of the SELECT list."
+    return ""
+
+
+# ---------- certified templates ----------
+
+def certified_template(question):
+    """Governed SQL for a question shape the small model cannot write reliably.
+
+    Returns (name, sql) or None. The numbers in the SQL come from the question text only (unit
+    and N), so nothing the model writes reaches the database on this path."""
+    q = question.lower()
+    top = re.search(r"\btop (\d{1,3})\b", q)
+    if top and re.search(r"\bshare\b|percent|%", q) and re.search(r"\b(customers?|compan(?:y|ies)|accounts?)\b", q):
+        n = int(top.group(1))
+        if 1 <= n <= 100:
+            unit = "mrr" if re.search(r"\bmrr\b", q) else "arr"
+            return "top_n_share", (
+                f"SELECT 100.0 * SUM({unit}) / (SELECT SUM({unit}) FROM mart_customer_health) "
+                f"FROM (SELECT {unit} FROM mart_customer_health ORDER BY {unit} DESC LIMIT {n})"
+            )
+    return None
+
+
+def _do_template(question, name, sql, execute, steps):
+    """Run a certified template. Returns an AgentResult, or None to fall back to the model."""
+    t = time.time()
+    try:
+        df = execute(validate_sql(sql))
+    except Exception as err:
+        _step(steps, "certified_template", t, template=name, error=str(err))
+        return None
+    _step(steps, "certified_template", t, template=name, rows=len(df))
+    return AgentResult(question=question, tool="query_mart", sql=sql, df=df, attempts=1,
+                       check_passed=True, steps=steps)
+
+
+# ---------- the agent loop ----------
+
+def _step(steps, name, started, **fields):
+    steps.append({"step": name, "ms": round((time.time() - started) * 1000), **fields})
+
+
+def run_agent(question, client, model, execute=duckdb_executor, metrics=None, log_path=LOG_PATH):
+    metrics = metrics or load_metrics()
+    steps = []
+
+    # 0. Screen: rule-based refusals before any model call.
+    blocked = screen_request(question)
+    if blocked:
+        code, reason = blocked
+        result = _do_escalate(question, reason, steps, code=code)
+        _write_log(log_path, result)
+        return result
+
+    # 0b. Certified template: governed SQL for shapes the model cannot write reliably.
+    template = certified_template(question)
+    if template:
+        result = _do_template(question, template[0], template[1], execute, steps)
+        if result:
+            _write_log(log_path, result)
+            return result
+
+    # 1. Route: pick a tool.
+    t = time.time()
+    try:
+        plan = _parse(client, model, _router_prompt(metrics), question, Plan)
+    except ValueError as err:
+        plan = Plan(tool="query_mart", metric="", reason=f"router fallback: {err}")
+    _step(steps, "route", t, tool=plan.tool, reason=plan.reason)
+
+    if plan.tool == "lookup_metric":
+        result = _do_lookup(question, plan, metrics, steps)
+    elif plan.tool == "escalate":
+        result = _do_escalate(question, plan.reason, steps, code="model_routed")
+    else:
+        result = _do_query(question, client, model, execute, metrics, steps)
+
+    _write_log(log_path, result)
+    return result
+
+
+def _do_lookup(question, plan, metrics, steps):
+    t = time.time()
+    found = lookup_metric(plan.metric or question, metrics)
+    if not found:
+        _step(steps, "lookup_metric", t, found=False, metric=plan.metric)
+        return _do_escalate(question, f"no governed definition for '{plan.metric or question}'", steps, code="no_definition")
+    key, d = found
+    _step(steps, "lookup_metric", t, found=True, metric=key)
+    message = f"{key}: {d['description']} Calculation: {d['sql']}. {d.get('notes', '')}".strip()
+    return AgentResult(question=question, tool="lookup_metric", message=message, steps=steps)
+
+
+def _do_escalate(question, reason, steps, code="model_routed"):
+    t = time.time()
+    message = f"This request was routed to a human data steward ({code}): {reason}."
+    _step(steps, "escalate", t, reason=reason, reason_code=code)
+    return AgentResult(question=question, tool="escalate", message=message, steps=steps)
+
+
+def _do_query(question, client, model, execute, metrics, steps):
+    result = AgentResult(question=question, tool="query_mart", steps=steps)
+    user_message = question
+    last_sql, last_error, last_issue = None, "", ""
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        result.attempts = attempt
+
+        t = time.time()
+        draft = _parse(client, model, _sql_prompt(metrics), user_message, SQLDraft)
+        _step(steps, "draft_sql", t, attempt=attempt, sql=draft.sql_query)
+
+        t = time.time()
+        try:
+            sql = validate_sql(draft.sql_query)
+        except GuardrailError as err:
+            _step(steps, "validate", t, attempt=attempt, passed=False, error=str(err))
+            result.sql, result.df = draft.sql_query, None
+            result.message = f"Blocked by guardrail: {err}"
+            return result
+        _step(steps, "validate", t, attempt=attempt, passed=True)
+
+        t = time.time()
+        try:
+            df = execute(sql)
+        except Exception as err:  # SQL errors go back to the model once
+            _step(steps, "run", t, attempt=attempt, error=str(err))
+            hint = rule_checks(question, sql)
+            user_message = _retry_message(question, sql, f"it failed with: {err}" + (f" {hint}" if hint else ""))
+            last_sql, last_error = sql, str(err)
+            continue
+        _step(steps, "run", t, attempt=attempt, rows=len(df))
+        result.sql, result.df, result.message = sql, df, ""
+
+        t = time.time()
+        issue = rule_checks(question, sql)
+        if issue:
+            _step(steps, "check", t, attempt=attempt, passed=False, issue=issue, source="rule")
+            result.check_passed = False
+            user_message = _retry_message(question, sql, issue)
+            last_issue = issue
+            continue
+
+        t = time.time()
+        check = _parse(
+            client, model, _check_prompt(metrics),
+            f"Question: {question}\nSQL: {sql}\nFirst rows:\n{df.head(5).to_string(index=False)}",
+            Check,
+        )
+        _step(steps, "check", t, attempt=attempt, passed=check.matches_definitions, issue=check.issue, source="model")
+        result.check_passed = check.matches_definitions
+        if check.matches_definitions:
+            return result
+        user_message = _retry_message(question, sql, check.issue)
+        last_issue = check.issue
+
+    if result.df is not None:
+        result.message = f"Answer returned, but the definition check still flagged it: {last_issue}"
+    else:
+        result.sql, result.message = last_sql, f"The query failed: {last_error}"
+    return result
+
+
+def _write_log(log_path, result):
+    if not log_path:
+        return
+    record = {
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "question": result.question,
+        "tool": result.tool,
+        "sql": result.sql,
+        "attempts": result.attempts,
+        "check_passed": result.check_passed,
+        "message": result.message,
+        "steps": result.steps,
+    }
+    try:
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, default=str) + "\n")
+    except OSError:
+        pass  # logging must never break an answer

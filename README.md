@@ -1,18 +1,23 @@
 # Executive Data Assistant
 
-A governed natural-language analytics app built with Python, DuckDB, Streamlit and an LLM (OpenAI or a local Ollama model). Non-technical leaders ask plain-English business questions and receive audited SQL, a results table and an automatic chart. Every question runs against a certified dbt mart, not raw tables.
+A governed natural-language analytics agent built with Python, DuckDB, Streamlit and an LLM (OpenAI or a local Ollama model). Non-technical leaders ask plain-English business questions and receive audited SQL, a results table and an automatic chart. Every question runs against a certified dbt mart, not raw tables, and every answer shows which tool was used and the steps taken.
 
 All data is synthetic. This is a portfolio demo, not a production system.
 
 ## Key Capabilities
 
 * **Governed data source:** The assistant queries one certified table, `mart_customer_health`, built and tested by the companion dbt project. The joins between subscriptions and support tickets happen in dbt, so the LLM never writes join logic.
-* **Structured SQL output:** A Pydantic model forces the LLM to return a single `sql_query` field, which prevents conversational text from breaking execution.
+* **Three tools:** `query_mart` (answer a data question), `lookup_metric` (answer "how is ARR defined?" from `metrics.yml`) and `escalate` (route personal-data requests, changes and unanswerable questions to a human).
+* **Request screen:** rule-based checks run before any model call and escalate requests to change data, expose personal or contact details, or explore the database beyond the mart, each with a reason code (`destructive_request`, `personal_data_request`, `schema_probe`).
+* **Agent loop:** route, draft SQL, validate, run, then check. The check has two parts: deterministic rules (right unit, company names when the question asks which companies, GROUP BY for comparisons) and a model review against the governed metric definitions. A failed check or SQL error gets one retry with the reviewer's feedback.
+* **Governed metric definitions:** `metrics.yml` holds the definition, SQL pattern and usage notes for each metric, plus worked examples. It is part of the prompt and the source for `lookup_metric`.
+* **Structured outputs:** Pydantic models force the LLM to return a route, a `sql_query` field or a check verdict, which prevents conversational text from breaking execution.
+* **Step log:** every step (route, draft, validate, run, check) is shown in the app and appended to `agent_log.jsonl`.
 * **Built-in guardrails:** The query must start with `SELECT`, runs on a read-only DuckDB connection (`read_only=True`) and uses `temperature=0`. An expandable SQL audit trail lets leaders verify every number.
 * **Hybrid inference:** Choose OpenAI (`gpt-4o-mini`) or a local Ollama `llama3.2` model.
 * **Exact-match caching:** Repeated questions within one hour return from Streamlit's cache (`@st.cache_data`, `ttl=3600`). It is not semantic caching: a reworded question is a cache miss.
 * **Automatic charts:** A bar chart is drawn when the result has a category column and a numeric metric.
-* **Golden-dataset evaluation:** `eval_sql.py` runs 5 verified questions against local Llama 3.2 and reports accuracy and latency.
+* **Golden-dataset evaluation:** `eval_sql.py` runs 5 verified questions against local Llama 3.2 and reports accuracy and latency. It reports two scores: exact-match (same rows and columns) and answer-contains (expected values present, extra columns allowed). Baseline (one prompt, one query): 80% exact. Run `python eval_sql.py --agent` for the agent.
 
 ## System Architecture
 
@@ -26,7 +31,7 @@ flowchart LR
 
     subgraph AI["2. AI & FinOps Layer"]
         E[Executive Question] --> F{Exact-Match Cache}
-        F -->|Cache Miss| G[LLM + Pydantic: Ollama or OpenAI]
+        F -->|Cache Miss| G[Agent: route, draft SQL, check vs metrics.yml]
         G --> H[Read-Only SQL Guardrail]
     end
 
@@ -80,9 +85,16 @@ Clone both repositories side by side. The dbt project writes the mart into this 
    ```
    Pick a backend in the sidebar. For OpenAI, paste an API key. For local use, run `ollama pull llama3.2` first.
 
-5. **Run the evaluation (local Llama 3.2 required):**
+5. **Run the demo questions and the tests:**
    ```bash
-   python eval_sql.py
+   python run_demo.py                    # local Ollama; add --backend openai to use OpenAI
+   python -m pytest tests                # logic tests with a scripted fake model, no LLM needed
+   ```
+
+6. **Run the evaluation (local Llama 3.2 required):**
+   ```bash
+   python eval_sql.py            # baseline
+   python eval_sql.py --agent    # agent
    ```
 
 On Streamlit Cloud the app seeds a small copy of the mart automatically if no database file exists.
@@ -96,15 +108,17 @@ On Streamlit Cloud the app seeds a small copy of the mart automatically if no da
 
 ## Current Limitations
 
-* One prompt and one SQL query per question: no tools or multi-step loop yet.
-* Guardrails are a read-only connection and a `SELECT` check: no table allowlist, row limit, timeout or refusal log yet.
-* The evaluation has 5 questions and one model, and reports cost as a fixed `$0.00`.
-* No token, dollar or latency logging.
+* The agent has 3 tools. Lineage lookup is not built.
+* Guardrails are a keyword-based request screen, a SELECT-only check, a single-statement check, a blocked-keyword list and a read-only connection. The screen is simple pattern matching and will miss reworded requests. There is no table allowlist, row limit, timeout or column masking yet.
+* The model's own check is weak: in the first demo run it passed 10 of 10 answers, including 3 wrong ones. The rule-based checks catch those patterns but are heuristics and will miss others. There is one retry, not a loop until success.
+* The evaluation has 10 questions and one model, and reports cost as a fixed `$0.00`.
+* No token, dollar or latency logging beyond per-step milliseconds.
+* Each question takes up to 3 model calls (route, draft, check), so a local model is slower than the single-call baseline.
 
 ## Scaling Roadmap
 
-* **Agent workflow:** Add tools (query the mart, look up a metric definition, escalate), a plan-validate-run loop and step logging.
-* **Guardrails:** Table allowlist, row limit and timeout, sensitive-column blocking and a refusal log.
+* **Agent workflow:** Add a lineage tool and move from prompt-based routing to tool calling if the model supports it.
+* **Guardrails:** Table allowlist, row limit and timeout, sensitive-column blocking and a refusal log with reason codes.
 * **Evaluation:** Grow the golden set to 30 to 50 questions, include refusal cases and run it in CI.
 * **FinOps:** Log tokens, dollars and latency, and add a per-session budget cap.
 * **Semantic layer:** Feed dbt `manifest.json` metric definitions into the prompt context.
